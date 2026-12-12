@@ -1,3 +1,4 @@
+import { RunLineage, RunRerun } from './RunRerun';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
@@ -24,7 +25,6 @@ import {
   ExpandOutlined,
   HistoryOutlined,
   InboxOutlined,
-  PlayCircleOutlined,
   ReloadOutlined,
   SearchOutlined,
   StopOutlined,
@@ -954,32 +954,21 @@ export default function RunsInspector({
     }
   };
 
-  const retrySelectedRun = async () => {
-    if (!selectedItem) return;
-    setRunActionLoading(true);
-    try {
-      const result = await api.retryRun(selectedItem.id);
-      message.success('Run submitted');
-      await loadRuns(true);
-      const key = `static:${result.runId}`;
-      setSelectedRunKey(key);
-      setSelectedRunId(result.runId);
-      eventStateRef.current = { key, events: [], lastSeq: 0 };
-      resourceRefreshRef.current = null;
-      await loadRunDetails(result.runId, 'static', {
-        silent: true,
-        resetEvents: true,
-        refreshResources: true,
-      });
-      const retriedRun = useWorkflowStore.getState().staticRuns.find((run) => run.run_id === result.runId);
-      if (retriedRun) {
-        setActiveRun(retriedRun);
-      }
-    } catch (error: any) {
-      console.error('Failed to retry run:', error);
-      message.error(error.response?.data?.error || 'Failed to retry run');
-    } finally {
-      setRunActionLoading(false);
+  const selectRerun = async (newRunId: string) => {
+    await loadRuns(true);
+    const key = `static:${newRunId}`;
+    setSelectedRunKey(key);
+    setSelectedRunId(newRunId);
+    eventStateRef.current = { key, events: [], lastSeq: 0 };
+    resourceRefreshRef.current = null;
+    await loadRunDetails(newRunId, 'static', {
+      silent: true,
+      resetEvents: true,
+      refreshResources: true,
+    });
+    const retriedRun = useWorkflowStore.getState().staticRuns.find((run) => run.run_id === newRunId);
+    if (retriedRun) {
+      setActiveRun(retriedRun);
     }
   };
 
@@ -1530,15 +1519,8 @@ export default function RunsInspector({
                 </Button>
               </Popconfirm>
             )}
-            {isAppRun(selectedStaticRun) && (
-              <Button
-                icon={<PlayCircleOutlined />}
-                onClick={retrySelectedRun}
-                loading={runActionLoading}
-              >
-                Retry
-              </Button>
-            )}
+            <RunRerun run={selectedStaticRun} onSubmitted={selectRerun} />
+            <RunLineage run={selectedStaticRun} onSelect={onOpenCanvas} />
           </Space>
         </Space>
 

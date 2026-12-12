@@ -672,6 +672,7 @@ export interface UnifiedRunTaskSnapshot {
 }
 
 export interface UnifiedRunSnapshot {
+  retried_by_run_ids?: string[];
   schema?: string;
   schema_version?: number;
   kind: 'static' | 'dynamic' | string;

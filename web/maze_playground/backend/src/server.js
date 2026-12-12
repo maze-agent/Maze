@@ -3115,7 +3115,10 @@ app.get('/api/runs', async (req, res) => {
     const workspaceId = String(req.query.workspaceId || '').trim();
     if (req.query.status) params.set('status', String(req.query.status));
     if (req.query.kind) params.set('kind', String(req.query.kind));
-    if (req.query.limit && !workspaceId) params.set('limit', String(req.query.limit));
+    if (req.query.limit !== undefined) params.set('limit', String(req.query.limit));
+    if (req.query.offset !== undefined) params.set('offset', String(req.query.offset));
+    if (workspaceId) params.set('workspace_id', workspaceId);
+    params.set('public_only', 'true');
     if (req.query.detail !== undefined) params.set('detail', String(req.query.detail));
     const query = params.toString();
     const result = await callMazeCore(`/runs${query ? `?${query}` : ''}`);
@@ -3393,7 +3396,7 @@ app.post('/api/cluster/nodes/:nodeId/:action', async (req, res) => {
 
 app.get('/api/runs/:runId', async (req, res) => {
   try {
-    const result = await callMazeCore(`/runs/${encodeURIComponent(req.params.runId)}`);
+    const result = await callMazeCore(`/runs/${encodeURIComponent(req.params.runId)}?public_only=true`);
     res.json({
       success: true,
       run: requirePublicCoreRun(result.run),

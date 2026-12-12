@@ -6,10 +6,12 @@ import { api } from '@/api/client';
 import { useWorkflowStore } from '@/stores/workflowStore';
 import type { UnifiedRunEvent, UnifiedRunSnapshot } from '@/types/workflow';
 import { runWorkflowName, runSubmissionOrderTime } from '@/utils/runSnapshot';
+import { RunLineage, RunRerun } from './RunRerun';
 import RunGraph, { RunTaskDetails } from './RunGraph';
 import Toolbar from './Toolbar';
 import WorkbenchShell from './WorkbenchShell';
 
+const PAGE_SIZE = 50;
 const activeStatuses = new Set(['created', 'submitted', 'queued', 'running']);
 function statusColor(status: string) {
   if (['completed', 'succeeded', 'finalized'].includes(status)) return 'green';
@@ -33,6 +35,8 @@ export default function RunWorkbench({ runId, onSelectRun, onDesign, onOpenHisto
   const [events, setEvents] = useState<UnifiedRunEvent[]>([]);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [runs, setRuns] = useState<UnifiedRunSnapshot[]>([]);
+  const [page, setPage] = useState(0);
+  const [hasNextPage, setHasNextPage] = useState(false);
   const [query, setQuery] = useState('');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [showAll, setShowAll] = useState(true);
@@ -94,9 +98,10 @@ export default function RunWorkbench({ runId, onSelectRun, onDesign, onOpenHisto
     let timer: number | undefined;
     async function load() {
       try {
-        const result = await api.getRuns({ limit: 200, workspaceId: showAll ? undefined : workspaceId });
+        const result = await api.getRuns({ limit: PAGE_SIZE + 1, offset: page * PAGE_SIZE, workspaceId: showAll ? undefined : workspaceId });
         if (disposed) return;
-        setRuns(result.runs.sort((a, b) => runSubmissionOrderTime(b) - runSubmissionOrderTime(a)));
+        setHasNextPage(result.runs.length > PAGE_SIZE);
+        setRuns(result.runs.slice(0, PAGE_SIZE).sort((a, b) => runSubmissionOrderTime(b) - runSubmissionOrderTime(a)));
         setListError('');
       } catch {
         if (!disposed) setListError('Run history could not be refreshed.');
@@ -105,7 +110,7 @@ export default function RunWorkbench({ runId, onSelectRun, onDesign, onOpenHisto
     }
     void load();
     return () => { disposed = true; window.clearTimeout(timer); };
-  }, [workspaceId, showAll, listVersion]);
+  }, [workspaceId, showAll, listVersion, page]);
 
   const visibleRuns = runs.map((item) => item.run_id === runId && run ? run : item)
     .filter((item) => `${runName(item)} ${item.run_id} ${item.status}`.toLowerCase().includes(query.trim().toLowerCase()));
@@ -117,6 +122,10 @@ export default function RunWorkbench({ runId, onSelectRun, onDesign, onOpenHisto
     : <div className="run-workbench-overview" data-testid="run-overview">
       <Typography.Title level={5}>{run ? runWorkflowName(run) : 'Run overview'}</Typography.Title>
       <Space size={4} wrap><Tag color={statusColor(run?.status || '')}>{run?.status || 'Loading'}</Tag><Tag>{run?.kind || 'run'}</Tag></Space>
+      {run && <Space direction="vertical" style={{ display: 'flex', marginTop: 12 }}>
+        <RunRerun run={run} onSubmitted={(id) => { setPage(0); refresh(); onSelectRun(id); }} />
+        <RunLineage run={run} onSelect={onSelectRun} />
+      </Space>}
       <Typography.Paragraph type="secondary" style={{ marginTop: 16 }}>Select a task to inspect its results, resources, inputs, logs and artifacts.</Typography.Paragraph>
       <Descriptions column={1} size="small" layout="vertical">
         <Descriptions.Item label="Run ID"><Typography.Text copyable style={{ wordBreak: 'break-all' }}>{runId}</Typography.Text></Descriptions.Item>
@@ -141,8 +150,13 @@ export default function RunWorkbench({ runId, onSelectRun, onDesign, onOpenHisto
       </Space>
       {!sidebarCollapsed && <>
       <Input prefix={<SearchOutlined />} placeholder="Filter runs" value={query} allowClear onChange={(event) => setQuery(event.target.value)} />
-      <Space style={{ margin: '14px 0' }}><Switch size="small" checked={showAll} onChange={setShowAll} /><Typography.Text type="secondary" style={{ fontSize: 12 }}>All workspaces and external runs</Typography.Text></Space>
+      <Space style={{ margin: '14px 0' }}><Switch size="small" checked={showAll} onChange={(checked) => { setShowAll(checked); setPage(0); }} /><Typography.Text type="secondary" style={{ fontSize: 12 }}>All workspaces and external runs</Typography.Text></Space>
       {listError && <Alert message={listError} type="warning" style={{ marginBottom: 12 }} />}
+      {(page > 0 || hasNextPage) && <Space>
+        <Button size="small" disabled={page === 0} onClick={() => setPage(page - 1)}>Previous</Button>
+        <Typography.Text>{page + 1}</Typography.Text>
+        <Button size="small" disabled={!hasNextPage} onClick={() => setPage(page + 1)}>Next</Button>
+      </Space>}
       {!visibleRuns.length && <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="No matching runs" />}
       {visibleRuns.map((item) => <button key={item.run_id} className="run-workbench-item" aria-pressed={item.run_id === runId} onClick={() => onSelectRun(item.run_id)}>
         <span className="run-workbench-item-title">{runName(item)}</span>

@@ -312,6 +312,7 @@ export const api = {
   },
 
   async getRuns(params?: {
+    offset?: number;
     status?: string;
     kind?: string;
     limit?: number;

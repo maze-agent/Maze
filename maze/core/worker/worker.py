@@ -9,6 +9,7 @@ import logging
 import requests
 import socket
 from maze.utils.utils import collect_gpu_info
+from maze.utils.http import cluster_http_session
 from maze.core.local_models import scan_local_model_refs
 
 logger = logging.getLogger(__name__)
@@ -121,11 +122,12 @@ class Worker():
         payload = data or {}
         for attempt in range(1, max(1, int(retries)) + 1):
             try:
-                response = requests.post(
-                    url,
-                    json=payload,
-                    timeout=Worker._operation_timeout(timeout, f"posting to {url}"),
-                )
+                with cluster_http_session(url) as session:
+                    response = session.post(
+                        url,
+                        json=payload,
+                        timeout=Worker._operation_timeout(timeout, f"posting to {url}"),
+                    )
                 if response.status_code == 200:
                     return Worker._parse_core_response(response, url)
                 last_error = RuntimeError(f"Failed to send request: {response.status_code}, {response.text}")
@@ -154,10 +156,11 @@ class Worker():
         last_error = None
         for attempt in range(1, max(1, int(retries)) + 1):
             try:
-                response = requests.get(
-                    url,
-                    timeout=Worker._operation_timeout(timeout, f"getting {url}"),
-                )
+                with cluster_http_session(url) as session:
+                    response = session.get(
+                        url,
+                        timeout=Worker._operation_timeout(timeout, f"getting {url}"),
+                    )
                 if response.status_code == 200:
                     return Worker._parse_core_response(response, url)
                 last_error = RuntimeError(f"Failed to send request: {response.status_code}, {response.text}")

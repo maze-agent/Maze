@@ -144,14 +144,14 @@ class MaClient:
 | `list_dynamic_runs(status=None, limit=None, detail=False)` | `list[dict]` | List dynamic runs, optionally filtered by status. |
 | `delete_dynamic_run(run_id)` | `dict` | Delete one dynamic run and its stored history. |
 | `cleanup_dynamic_runs(statuses=None, older_than_days=None, dry_run=True)` | `dict` | Bulk cleanup. `dry_run=True` only reports candidates. |
-| `list_runs(status=None, kind=None, limit=None, detail=False)` | `list[dict]` | Unified listing for static, dynamic, and app runs. |
+| `list_runs(status=None, kind=None, limit=None, detail=False, *, offset=0, workspace_id=None)` | `list[dict]` | Unified listing for static, dynamic, and app runs. |
 | `get_run(run_id)` | `dict` | Get a unified run snapshot. |
 | `get_run_tasks(run_id)` / `get_run_task(run_id, task_id)` | `list[dict]` / `dict` | Inspect run tasks. |
 | `get_run_artifacts(run_id)` / `get_run_task_artifacts(run_id, task_id)` | `list[dict]` | Inspect run or task artifacts. |
 | `get_run_events(run_id, after=None)` | `list[dict]` | Read run events, optionally after a sequence number. |
 | `get_run_logs(run_id, tail=500, task_id=None)` | `dict` | Read run or task log tail. |
 | `cancel_run(run_id, reason=None)` | `dict` | Cancel a static or dynamic run. |
-| `retry_run(run_id, ...)` | `dict` | Retry an AppSpec run. Only AppSpec runs are supported. |
+| `retry_run(run_id, ...)` | `dict` | Rerun a saved static DAG or AppSpec from the beginning. The response links the new run to the original. Workspace files are read again. |
 | `wait_run(run_id, timeout=None, poll_interval=0.5)` | `dict` | Poll until the run reaches a terminal state. |
 | `stream_run(run_id, poll_interval=0.2)` | `Iterator[dict]` | Yield events until a terminal event/state appears. |
 | `get_ray_head_port()` | `dict` | Return Ray Head port information for worker connection. |

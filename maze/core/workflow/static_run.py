@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List
 
+from maze.core.runs.index import RunIndex
 from maze.core.scheduler.result_summary import to_json_safe
 from maze.metrics.usage import resource_usage
 from maze.core.workflow.dynamic_store import (
@@ -701,6 +702,7 @@ class StaticRunStore:
         self.workspace_dir = Path(workspace_dir).expanduser().resolve() if workspace_dir else default_workspace_dir()
         self.runs_dir = self.workspace_dir / "workflow_runs" / "static_runs"
         _ensure_private_directory(self.runs_dir)
+        self.index = RunIndex(static_run_summary)
         self._event_log_states: Dict[Path, _EventLogState] = {}
 
     def run_dir(self, run_id: str) -> Path:
@@ -726,6 +728,15 @@ class StaticRunStore:
             ) from exc
 
     def save_run(self, snapshot: Dict[str, Any]):
+        with self.index.lock:
+            try:
+                self._write_run(snapshot)
+                self.index.update(snapshot)
+            except BaseException:
+                self.index.ready = False
+                raise
+
+    def _write_run(self, snapshot: Dict[str, Any]):
         run_id = snapshot["run_id"]
         run_dir = self.run_dir(run_id)
         run_dir_existed = run_dir.exists()
@@ -932,11 +943,18 @@ class StaticRunStore:
         return events
 
     def list_runs(self, summary: bool = False) -> List[Dict[str, Any]]:
+        with self.index.lock:
+            snapshots = self._scan_runs()
+            if not self.index.ready:
+                self.index.rebuild(snapshots)
+            return [static_run_summary(item) for item in snapshots] if summary else snapshots
+
+    def _scan_runs(self) -> List[Dict[str, Any]]:
         snapshots = []
         for path in self.runs_dir.glob("*/run.json"):
             try:
                 snapshot = self.load_run(path.parent.name)
-                snapshots.append(static_run_summary(snapshot) if summary else snapshot)
+                snapshots.append(snapshot)
             except Exception:
                 continue
         snapshots.sort(key=lambda item: item.get("created_time") or 0, reverse=True)

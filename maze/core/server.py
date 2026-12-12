@@ -863,6 +863,13 @@ async def validate_dag_workflow(req: Request):
 async def submit_dag_workflow(req: Request):
     try:
         data = await req.json()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return await _submit_dag_payload(req, data)
+
+
+async def _submit_dag_payload(req: Request, data: dict):
+    try:
         if not isinstance(data, dict):
             raise TypeError("request body must be a JSON object")
 
@@ -999,24 +1006,33 @@ async def list_runs(
     kind: Optional[str] = None,
     limit: Optional[int] = None,
     detail: bool = False,
+    offset: int = 0,
+    workspace_id: Optional[str] = None,
+    public_only: bool = False,
 ):
     try:
         return {
             "status": "success",
             "runs": _redact_artifact_secrets(
-                await mapath.list_runs(status=status, kind=kind, limit=limit, detail=detail)
+                await mapath.list_runs(status=status, kind=kind, limit=limit, detail=detail,
+                                       offset=offset, workspace_id=workspace_id, public_only=public_only)
             ),
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/runs/{run_id}")
-async def get_run(run_id: str):
+async def get_run(run_id: str, public_only: bool = False):
     try:
-        return {
-            "status": "success",
-            "run": _redact_artifact_secrets(await mapath.get_run_snapshot(run_id)),
-        }
+        snapshot = await mapath.get_run_snapshot(run_id)
+        if snapshot.get("kind") == "static":
+            store = mapath.static_run_store
+            with store.index.lock:
+                if not store.index.ready:
+                    store.list_runs()
+                children = store.index.children(run_id, public_only=public_only)
+            snapshot = {**snapshot, "retried_by_run_ids": children}
+        return {"status": "success", "run": _redact_artifact_secrets(snapshot)}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -1130,9 +1146,52 @@ async def retry_run(run_id: str, req: Request):
             data = {}
         snapshot = await mapath.get_run_snapshot(run_id)
         metadata = snapshot.get("metadata") or {}
+        if snapshot.get("kind") != "dynamic" and metadata.get("dag_spec") and metadata.get("run_kind") != "app":
+            spec = copy.deepcopy(metadata["dag_spec"])
+            run = spec.setdefault("run", {})
+            run.pop("run_id", None)
+            spec["workflow_id"] = snapshot["workflow_id"]
+            if "run_inputs" in snapshot:
+                run["inputs"] = copy.deepcopy(snapshot["run_inputs"])
+            if data.get("timeout_seconds") is not None:
+                run["timeout_seconds"] = data["timeout_seconds"]
+            # For new runs this is the submitted context, before Core issued
+            # per-run capabilities or staged outputs. Older snapshots store
+            # the specification but may lack request-level file overrides.
+            if "submission_file_context" in snapshot:
+                run["file_context"] = copy.deepcopy(snapshot["submission_file_context"])
+            elif not run.get("file_context"):
+                artifact_status = (snapshot.get("dispatch") or {}).get("artifact_status")
+                if artifact_status == "none":
+                    run["artifact_mode"] = False
+                elif (artifact_status in {"ready", "revoked"} and not run.get("workspace_dir")
+                      and not data.get("workspace_dir") and data.get("file_context") is None):
+                    raise HTTPException(status_code=409, detail="This older run requires its original workspace_dir or file_context to rerun")
+            if data.get("workspace_dir"):
+                run["workspace_dir"] = data["workspace_dir"]
+                if run.get("file_context"):
+                    run["file_context"]["workspace_dir"] = data["workspace_dir"]
+            if data.get("artifact_mode") is not None:
+                run["artifact_mode"] = data["artifact_mode"]
+                if run.get("file_context") and not data["artifact_mode"]:
+                    run["file_context"].pop("artifact_store", None)
+            submission = {
+                "spec": spec,
+                "metadata": {
+                    **metadata,
+                    **(data.get("metadata") or {}),
+                    "retried_from_run_id": run_id,
+                },
+                "tags": [*(snapshot.get("tags") or []), *(data.get("tags") or []), "retry"],
+            }
+            if data.get("file_context") is not None:
+                submission["file_context"] = data["file_context"]
+            result = await _submit_dag_payload(req, submission)
+            return _redact_artifact_secrets({**result, "retried_from_run_id": run_id})
+
         spec = metadata.get("app_spec")
-        if not spec:
-            raise HTTPException(status_code=400, detail="Only AppSpec runs can be retried through this endpoint")
+        if not spec or snapshot.get("kind") == "dynamic":
+            raise HTTPException(status_code=400, detail="A saved static DAG or AppSpec is required to rerun")
 
         spec = app_spec_from_payload(
             spec,
@@ -1161,7 +1220,7 @@ async def retry_run(run_id: str, req: Request):
             "retried_from_run_id": run_id,
         }
         previous_tags = snapshot.get("tags") or []
-        tags = list(dict.fromkeys([*previous_tags, *data.get("tags", []), "app", "retry"]))
+        tags = list(dict.fromkeys([*previous_tags, *(data.get("tags") or []), "app", "retry"]))
         new_run_id = mapath.run_workflow(
             workflow_id,
             file_context=file_context,

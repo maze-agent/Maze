@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List
 
+from maze.core.runs.index import RunIndex
 from maze.core.scheduler.result_summary import to_json_safe
 from maze.core.workflow.dynamic import TERMINAL_DYNAMIC_RUN_STATUSES
 
@@ -92,6 +93,7 @@ class DynamicRunStore:
         self.runs_dir = self.workspace_dir / "workflow_runs" / "dynamic"
         _ensure_private_directory(self.runs_dir)
         self.workspaces_dir = self.workspace_dir / "workspaces"
+        self.index = RunIndex(dynamic_run_summary)
         self._event_log_states: Dict[Path, _EventLogState] = {}
 
     def run_dir(self, run_id: str) -> Path:
@@ -147,6 +149,15 @@ class DynamicRunStore:
         return run_dir / "events.jsonl"
 
     def save_run(self, snapshot: Dict[str, Any]):
+        with self.index.lock:
+            try:
+                self._write_run(snapshot)
+                self.index.update(snapshot)
+            except BaseException:
+                self.index.ready = False
+                raise
+
+    def _write_run(self, snapshot: Dict[str, Any]):
         run_id = snapshot["run_id"]
         payload = {
             **to_json_safe(snapshot),
@@ -621,6 +632,13 @@ class DynamicRunStore:
         )
 
     def list_runs(self, summary: bool = False) -> List[Dict[str, Any]]:
+        with self.index.lock:
+            snapshots = self._scan_runs()
+            if not self.index.ready:
+                self.index.rebuild(snapshots)
+            return [dynamic_run_summary(item) for item in snapshots] if summary else snapshots
+
+    def _scan_runs(self) -> List[Dict[str, Any]]:
         snapshots = []
         paths = list(self.runs_dir.glob("*/run.json"))
         paths.extend((self.workspace_dir / "runs").glob("*/dynamic_run.json"))
@@ -638,13 +656,22 @@ class DynamicRunStore:
                 with path.open("r", encoding="utf-8") as handle:
                     _set_private_file_descriptor_mode(handle.fileno())
                     snapshot = json.load(handle)
-                snapshots.append(dynamic_run_summary(snapshot) if summary else snapshot)
+                snapshots.append(snapshot)
             except Exception:
                 continue
         snapshots.sort(key=lambda item: item.get("created_time") or 0, reverse=True)
         return snapshots
 
     def delete_run(self, run_id: str):
+        with self.index.lock:
+            try:
+                self._delete_files(run_id)
+                self.index.remove(run_id)
+            except BaseException:
+                self.index.ready = False
+                raise
+
+    def _delete_files(self, run_id: str):
         snapshot = self.load_run(run_id)
         run_dirs = {self.run_dir(run_id)}
         workspace_run_dir = self.workspace_run_dir_from_snapshot(snapshot)
@@ -827,6 +854,7 @@ def dynamic_run_summary(snapshot: Dict[str, Any]) -> Dict[str, Any]:
         "schema_version": snapshot.get("schema_version", SCHEMA_VERSION),
         "kind": "dynamic",
         "summary": True,
+        "metadata": snapshot.get("metadata") or {},
         "run_id": snapshot.get("run_id"),
         "status": snapshot.get("status"),
         "mode": mode,

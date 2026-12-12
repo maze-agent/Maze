@@ -309,6 +309,9 @@ class MaClient:
         kind: Optional[str] = None,
         limit: Optional[int] = None,
         detail: bool = False,
+        *,
+        offset: int = 0,
+        workspace_id: Optional[str] = None,
     ) -> list[dict]:
         params = {}
         if status:
@@ -317,6 +320,10 @@ class MaClient:
             params["kind"] = kind
         if limit is not None:
             params["limit"] = limit
+        if offset:
+            params["offset"] = offset
+        if workspace_id:
+            params["workspace_id"] = workspace_id
         if detail:
             params["detail"] = "true"
 
@@ -466,7 +473,7 @@ class MaClient:
         run_id: str,
         *,
         workspace_dir: Optional[str] = None,
-        artifact_mode: bool = True,
+        artifact_mode: Optional[bool] = None,
         timeout_seconds: Optional[float] = None,
         tags: Optional[list[str]] = None,
         metadata: Optional[dict] = None,
@@ -475,7 +482,7 @@ class MaClient:
             f"{self.server_url}/runs/{run_id}/retry",
             json={
                 "workspace_dir": workspace_dir,
-                "artifact_mode": artifact_mode,
+                **({"artifact_mode": artifact_mode} if artifact_mode is not None else {}),
                 "timeout_seconds": timeout_seconds,
                 "tags": tags,
                 "metadata": metadata,

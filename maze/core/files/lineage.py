@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import hashlib
-import ipaddress
 import mimetypes
 import os
 import shutil
@@ -9,9 +8,9 @@ import tempfile
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict
-from urllib.parse import urlsplit
 
 from maze.core.files.artifact_store import LocalCASArtifactStore, artifact_uri
+from maze.utils.http import cluster_http_session
 
 
 TASK_RESULT_ENVELOPE = "__maze_task_result_envelope__"
@@ -145,25 +144,7 @@ def _artifact_headers(file_context: Dict[str, Any]) -> Dict[str, str]:
 
 
 def _artifact_http_session(file_context: Dict[str, Any]):
-    """Keep private cluster transfers off ambient Internet proxies."""
-    import requests
-
-    session = requests.Session()
-    host = urlsplit(_artifact_base_url(file_context)).hostname or ""
-    try:
-        address = ipaddress.ip_address(host)
-        internal = address.is_private or address.is_loopback or address.is_link_local
-    except ValueError:
-        internal = host == "localhost" or host.endswith(".localhost")
-    if internal:
-        session.trust_env = False
-        # Proxy bypass must not disable a configured CA bundle for private HTTPS.
-        session.verify = (
-            os.environ.get("REQUESTS_CA_BUNDLE")
-            or os.environ.get("CURL_CA_BUNDLE")
-            or True
-        )
-    return session
+    return cluster_http_session(_artifact_base_url(file_context))
 
 
 def _private_artifacts(file_context: Dict[str, Any]) -> bool:

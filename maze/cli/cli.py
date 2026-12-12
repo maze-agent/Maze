@@ -15,7 +15,8 @@ import socket
 from pathlib import Path
 from urllib.parse import urlparse
 from contextlib import contextmanager
-from maze.core.worker.worker import Worker
+from maze.core.worker.worker import Worker, WORKER_STOP_TIMEOUT_SECONDS
+from maze.utils.http import cluster_http_session
 from maze.core.application.spec import app_spec_from_payload, load_app_spec_file
 from maze.core.scheduler.strategy import SchedulingAlgorithm
 import asyncio
@@ -38,15 +39,16 @@ MAZE_RUNTIME_DIR = Path(
     or ((_xdg_state_home and Path(_xdg_state_home) / "maze") or Path.home() / ".local" / "state" / "maze")
 ).expanduser()
 HEAD_STATE_PATH = MAZE_RUNTIME_DIR / "head.json"
+WORKER_STATE_PATH = MAZE_RUNTIME_DIR / "worker.json"
 HEAD_LOG_DIR = MAZE_RUNTIME_DIR / "logs"
 
 
 @contextmanager
-def _head_state_lock():
+def _runtime_state_lock(state_path: Path):
     if fcntl is None:
-        raise RuntimeError("Maze head lifecycle requires Linux file locking")
-    HEAD_STATE_PATH.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    lock_path = HEAD_STATE_PATH.with_suffix(".lock")
+        raise RuntimeError("Maze lifecycle requires Linux file locking")
+    state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    lock_path = state_path.with_suffix(".lock")
     flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0)
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
@@ -134,17 +136,24 @@ def _check_pidfd_support() -> None:
         os.close(pidfd)
 
 
-def _read_head_state() -> dict | None:
+def _read_runtime_state(path: Path) -> dict | None:
     try:
-        state = json.loads(HEAD_STATE_PATH.read_text(encoding="utf-8"))
+        state = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return None
     if not isinstance(state, dict):
-        raise ValueError("head state is not a JSON object")
+        raise ValueError(f"{path} does not contain a JSON object")
     return state
 
 
-def _head_process_matches(state: dict) -> tuple[bool, str]:
+def _write_runtime_state(path: Path, state: dict) -> None:
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    temporary.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+    temporary.chmod(0o600)
+    temporary.replace(path)
+
+
+def _process_matches(state: dict, *arguments: str) -> tuple[bool, str]:
     try:
         pid = int(state["pid"])
         recorded_start_time = str(state["start_time"])
@@ -157,19 +166,19 @@ def _head_process_matches(state: dict) -> tuple[bool, str]:
     if identity["start_time"] != recorded_start_time:
         return False, f"PID {pid} has been reused by another process"
     command = identity["command"]
-    if "start" not in command or "--head" not in command:
-        return False, f"PID {pid} is not a Maze head parent"
+    if any(argument not in command for argument in arguments):
+        return False, f"PID {pid} does not match the recorded Maze command"
     return True, "running"
 
 
 def _head_runtime_status() -> dict:
     try:
-        state = _read_head_state()
+        state = _read_runtime_state(HEAD_STATE_PATH)
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         return {"status": "invalid", "reason": str(exc), "state_path": str(HEAD_STATE_PATH)}
     if state is None:
         return {"status": "stopped", "reason": "no runtime state", "state_path": str(HEAD_STATE_PATH)}
-    matches, reason = _head_process_matches(state)
+    matches, reason = _process_matches(state, "start", "--head")
     return {
         **state,
         "status": "running" if matches else "stale",
@@ -179,9 +188,9 @@ def _head_runtime_status() -> dict:
 
 
 def _remove_head_state_if_owned(pid: int, start_time: str) -> None:
-    with _head_state_lock():
+    with _runtime_state_lock(HEAD_STATE_PATH):
         try:
-            state = _read_head_state()
+            state = _read_runtime_state(HEAD_STATE_PATH)
         except (OSError, ValueError, json.JSONDecodeError):
             return
         if state is None:
@@ -192,13 +201,13 @@ def _remove_head_state_if_owned(pid: int, start_time: str) -> None:
 
 def _ensure_no_running_head_unlocked() -> None:
     try:
-        state = _read_head_state()
+        state = _read_runtime_state(HEAD_STATE_PATH)
     except (OSError, ValueError, json.JSONDecodeError):
         HEAD_STATE_PATH.unlink(missing_ok=True)
         return
     if state is None:
         return
-    matches, _reason = _head_process_matches(state)
+    matches, _reason = _process_matches(state, "start", "--head")
     if matches:
         raise RuntimeError(
             f"Maze head is already running (pid={state['pid']}). Run `maze stop` first."
@@ -207,7 +216,7 @@ def _ensure_no_running_head_unlocked() -> None:
 
 
 def _ensure_no_running_head() -> None:
-    with _head_state_lock():
+    with _runtime_state_lock(HEAD_STATE_PATH):
         _ensure_no_running_head_unlocked()
 
 
@@ -243,12 +252,9 @@ def _register_head_runtime(
         "detached": os.environ.get("MAZE_HEAD_DETACHED") == "1",
         "log": runtime_log,
     }
-    with _head_state_lock():
+    with _runtime_state_lock(HEAD_STATE_PATH):
         _ensure_no_running_head_unlocked()
-        temporary_path = HEAD_STATE_PATH.with_name(f".{HEAD_STATE_PATH.name}.{os.getpid()}.tmp")
-        temporary_path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
-        temporary_path.chmod(0o600)
-        temporary_path.replace(HEAD_STATE_PATH)
+        _write_runtime_state(HEAD_STATE_PATH, state)
     return state
 
 
@@ -643,12 +649,12 @@ def _wait_for_detached_head(process, port: int, log_path: Path) -> dict:
             )
 
         try:
-            state = _read_head_state()
+            state = _read_runtime_state(HEAD_STATE_PATH)
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             last_error = str(exc)
             state = None
         if state is not None and state.get("pid") == process.pid:
-            matches, reason = _head_process_matches(state)
+            matches, reason = _process_matches(state, "start", "--head")
             if matches:
                 try:
                     response = requests.get(
@@ -715,9 +721,9 @@ def start_head_detached(args) -> None:
 
 def stop_head(*, timeout: float = HEAD_STOP_TIMEOUT_SECONDS, force: bool = False) -> None:
     pidfd = None
-    with _head_state_lock():
+    with _runtime_state_lock(HEAD_STATE_PATH):
         try:
-            state = _read_head_state()
+            state = _read_runtime_state(HEAD_STATE_PATH)
         except (OSError, ValueError, json.JSONDecodeError) as exc:
             HEAD_STATE_PATH.unlink(missing_ok=True)
             print(f"Removed invalid Maze head runtime state: {exc}")
@@ -741,7 +747,7 @@ def stop_head(*, timeout: float = HEAD_STOP_TIMEOUT_SECONDS, force: bool = False
             return
         except OSError as exc:
             raise RuntimeError(f"Unable to verify Maze head {pid} with pidfd: {exc}") from exc
-        matches, reason = _head_process_matches(state)
+        matches, reason = _process_matches(state, "start", "--head")
         if not matches:
             os.close(pidfd)
             HEAD_STATE_PATH.unlink(missing_ok=True)
@@ -791,27 +797,100 @@ def stop_head(*, timeout: float = HEAD_STOP_TIMEOUT_SECONDS, force: bool = False
 
 
 def start_worker(addr: str, agent: bool = False, heartbeat_interval: float = 10):
+    if not agent:
+        with _runtime_state_lock(WORKER_STATE_PATH):
+            return Worker.start_worker(addr, heartbeat_interval=heartbeat_interval)
+
+    identity = _process_identity(os.getpid())
+    if identity is None:
+        raise RuntimeError("Worker agent lifecycle requires readable Linux /proc metadata")
+
+    def interrupt_agent(_signum, _frame):
+        raise SystemExit(0)
+
+    previous_handler = signal.signal(signal.SIGTERM, interrupt_agent)
     try:
-        return Worker.start_worker(
-            addr,
-            agent=agent,
-            heartbeat_interval=heartbeat_interval,
-        )
+        with _runtime_state_lock(WORKER_STATE_PATH):
+            previous = _read_runtime_state(WORKER_STATE_PATH)
+            if previous and _process_matches(previous, "start", "--worker", "--agent")[0]:
+                raise RuntimeError(f"A Maze worker agent is already running (pid={previous['pid']})")
+            state = {"pid": identity["pid"], "start_time": identity["start_time"], "addr": addr}
+            _write_runtime_state(WORKER_STATE_PATH, state)
+        try:
+            return Worker.start_worker(addr, agent=True, heartbeat_interval=heartbeat_interval)
+        finally:
+            # A second stop must allow the first cleanup to finish.
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            Worker.stop_worker()
+            # A new agent cannot replace our state while this PID is live.
+            WORKER_STATE_PATH.unlink(missing_ok=True)
     finally:
-        if agent:
-            pending_error = sys.exc_info()[1]
-            try:
-                Worker.stop_worker()
-            except Exception:
-                if pending_error is None:
-                    raise
-                logger.exception(
-                    "Failed to stop the local Ray worker while handling %s",
-                    type(pending_error).__name__,
-                )
+        signal.signal(signal.SIGTERM, previous_handler)
+
+
+def _stop_recorded_worker_agent(state: dict) -> None:
+    pid = state["pid"]
+    try:
+        descriptor = _open_pidfd(pid)
+    except ProcessLookupError:
+        return
+    try:
+        if not _process_matches(state, "start", "--worker", "--agent")[0]:
+            return
+        try:
+            _pidfd_send_signal(descriptor, signal.SIGTERM)
+        except ProcessLookupError:
+            return
+        if not _wait_for_pidfd(descriptor, WORKER_STOP_TIMEOUT_SECONDS + 10):
+            raise RuntimeError(f"Worker agent {pid} is still stopping")
+    finally:
+        os.close(descriptor)
+
+
+def _legacy_worker_agents():
+    """Find agents started by the same CLI before worker state was recorded."""
+    cli_script = str(Path(sys.executable).with_name("maze"))
+    for entry in Path("/proc").glob("[0-9]*"):
+        pid = int(entry.name)
+        if pid == os.getpid():
+            continue
+        try:
+            if entry.stat().st_uid != os.getuid():
+                continue
+            if not os.path.samefile(entry / "exe", sys.executable):
+                continue
+        except OSError:
+            continue
+        identity = _process_identity(pid)
+        if identity is None:
+            continue
+        args = identity["command"][1:]
+        if args[:2] == [cli_script, "start"]:
+            args = args[2:]
+        elif args[:3] == ["-m", "maze.cli.cli", "start"]:
+            args = args[3:]
+        else:
+            continue
+        if "--worker" in args and "--agent" in args:
+            yield identity
+
 
 def stop_worker():
-    Worker.stop_worker()
+    with _runtime_state_lock(WORKER_STATE_PATH):
+        state = _read_runtime_state(WORKER_STATE_PATH)
+        cleaned_by_agent = False
+        if state and _process_matches(state, "start", "--worker", "--agent")[0]:
+            _stop_recorded_worker_agent(state)
+            cleaned_by_agent = not WORKER_STATE_PATH.exists()
+        for agent in _legacy_worker_agents():
+            _stop_recorded_worker_agent(agent)
+            cleaned_by_agent = False
+        if cleaned_by_agent:
+            print("Maze worker agent and local Ray worker stopped.")
+            return
+        # One-shot workers and stale agent state still require local Ray cleanup.
+        Worker.stop_worker()
+        WORKER_STATE_PATH.unlink(missing_ok=True)
 
 
 def _directory_writable(path: Path) -> tuple[bool, str]:
@@ -828,7 +907,8 @@ def _directory_writable(path: Path) -> tuple[bool, str]:
 
 def _http_health(url: str) -> tuple[bool, str]:
     try:
-        response = requests.get(url, timeout=3)
+        with cluster_http_session(url) as session:
+            response = session.get(url, timeout=3)
     except requests.RequestException as exc:
         return False, str(exc)
     if response.status_code >= 400:
@@ -955,11 +1035,14 @@ def _doctor_results(args) -> list[dict]:
         )
 
     core_health_url = f"{server_url.rstrip('/')}/cluster/resources"
+    with cluster_http_session(core_health_url) as session:
+        proxies = session.merge_environment_settings(core_health_url, {}, False, None, None)["proxies"]
+    core_route = "proxy" if requests.utils.select_proxy(core_health_url, proxies) else "direct"
     core_ok, core_detail = _http_health(core_health_url)
     add(
         "http:core",
         core_ok,
-        f"{core_health_url}: {core_detail}",
+        f"{core_health_url} ({core_route}): {core_detail}",
         required=head_running or configured_server_url is not None,
     )
 
@@ -1004,7 +1087,8 @@ def _request_core(method: str, server_url: str, path: str, **kwargs):
     url = server_url.rstrip("/") + path
     request_timeout = kwargs.pop("timeout", 10)
     try:
-        response = requests.request(method, url, timeout=request_timeout, **kwargs)
+        with cluster_http_session(url) as session:
+            response = session.request(method, url, timeout=request_timeout, **kwargs)
     except requests.RequestException as exc:
         raise SystemExit(f"Failed to connect to Maze core at {server_url}: {exc}") from exc
     if response.status_code >= 400:

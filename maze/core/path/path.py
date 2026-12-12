@@ -1,4 +1,5 @@
 import hashlib
+from contextlib import ExitStack
 import math
 import os
 import time
@@ -1407,6 +1408,8 @@ class MaPath:
         )
         static_run.submitted_time = submit_workflow.graph.graph["submission_time"]
         static_run._submission_digest = submission_digest
+        if (metadata or {}).get("run_kind") == "dag":
+            static_run.submission_file_context = copy.deepcopy(file_context)
         root_task_ids = [task.task_id for task in submit_workflow.get_start_task()]
         static_run._dispatch = {
             "schema_version": 1,
@@ -2940,6 +2943,8 @@ class MaPath:
     @staticmethod
     def _static_run_snapshot(static_run: StaticRun) -> Dict[str, Any]:
         snapshot = static_run.snapshot()
+        if hasattr(static_run, "submission_file_context"):
+            snapshot["submission_file_context"] = static_run.submission_file_context
         dispatch = getattr(static_run, "_dispatch", None)
         if dispatch is not None:
             snapshot[RUN_WORKFLOW_DISPATCH_FIELD] = copy.deepcopy(dispatch)
@@ -3225,29 +3230,37 @@ class MaPath:
         kind: str | None = None,
         limit: int | None = None,
         detail: bool = False,
+        offset: int = 0,
+        workspace_id: str | None = None,
+        public_only: bool = False,
     ):
-        runs = []
-        include_static = kind in (None, "static")
-        include_dynamic = kind in (None, "dynamic")
-
-        if include_static:
-            static_runs = self.static_run_store.list_runs(summary=not detail)
-            runs.extend(static_runs)
-
-        if include_dynamic:
-            dynamic_runs = self.dynamic_run_store.list_runs(summary=not detail)
-            normalized_dynamic = [
-                self._normalize_dynamic_run_snapshot(run) if detail else self._normalize_dynamic_run_summary(run)
-                for run in dynamic_runs
-            ]
-            runs.extend(normalized_dynamic)
-
-        if status:
-            runs = [run for run in runs if run.get("status") == status or run.get("native_status") == status]
-
-        runs.sort(key=lambda item: item.get("created_time") or 0, reverse=True)
-        if limit is not None:
-            runs = runs[: max(0, limit)]
+        stores = {}
+        if kind in (None, "static"):
+            stores["static"] = self.static_run_store
+        if kind in (None, "dynamic"):
+            stores["dynamic"] = self.dynamic_run_store
+        offset = max(0, offset)
+        page_end = None if limit is None else offset + max(0, limit)
+        rows = []
+        # Keep the selected page and its snapshots consistent with concurrent saves.
+        with ExitStack() as stack:
+            for run_kind, store in stores.items():
+                stack.enter_context(store.index.lock)
+                if not store.index.ready:
+                    store.list_runs()
+                statuses = [status] if status else []
+                if run_kind == "dynamic" and status in {"succeeded", "cancelled"}:
+                    statuses.append({"succeeded": "finalized", "cancelled": "canceled"}[status])
+                for created, run_id in store.index.newest(statuses, workspace_id, public_only, page_end):
+                    rows.append((created, run_id, run_kind))
+            rows.sort(reverse=True)
+            runs = []
+            for _, run_id, run_kind in rows[offset:page_end]:
+                store = stores[run_kind]
+                snapshot = store.load_run(run_id) if detail else store.index.summary(run_id)
+                if run_kind == "dynamic":
+                    snapshot = self._normalize_dynamic_run_snapshot(snapshot)
+                runs.append(snapshot)
         return runs
 
     async def get_run_snapshot(self, run_id:str):

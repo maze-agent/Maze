@@ -135,14 +135,14 @@ class MaClient:
 | `list_dynamic_runs(status=None, limit=None, detail=False)` | `list[dict]` | 列出动态 run（可按状态过滤） |
 | `delete_dynamic_run(run_id)` | `dict` | 删除动态 run 及其历史 |
 | `cleanup_dynamic_runs(statuses=None, older_than_days=None, dry_run=True)` | `dict` | 批量清理；`dry_run=True` 时只返回会被清理的列表 |
-| `list_runs(status=None, kind=None, limit=None, detail=False)` | `list[dict]` | 统一列出静态 / 动态 / app run |
+| `list_runs(status=None, kind=None, limit=None, detail=False, *, offset=0, workspace_id=None)` | `list[dict]` | 统一列出静态 / 动态 / app run |
 | `get_run(run_id)` | `dict` | 统一获取 run 快照 |
 | `get_run_tasks(run_id)` / `get_run_task(run_id, task_id)` | `list[dict]` / `dict` | 查询 run 内 task 状态 |
 | `get_run_artifacts(run_id)` / `get_run_task_artifacts(run_id, task_id)` | `list[dict]` | 查询 run 或 task 产物 |
 | `get_run_events(run_id, after=None)` | `list[dict]` | 增量读取 run 事件 |
 | `get_run_logs(run_id, tail=500, task_id=None)` | `dict` | 读取 run/task 日志尾部 |
 | `cancel_run(run_id, reason=None)` | `dict` | 统一取消静态或动态 run |
-| `retry_run(run_id, ...)` | `dict` | 重跑 AppSpec run（仅 AppSpec run 支持） |
+| `retry_run(run_id, ...)` | `dict` | 按原参数重跑完整静态 DAG 或 AppSpec，重新读取工作区文件。响应包含新旧 Run ID。 |
 | `wait_run(run_id, timeout=None, poll_interval=0.5)` | `dict` | 轮询等待 run 进入终态 |
 | `stream_run(run_id, poll_interval=0.2)` | `Iterator[dict]` | 轮询事件流直到终态事件 |
 | `get_ray_head_port()` | `dict` | 拿到 Ray Head 端口（外部 worker 接入用） |
