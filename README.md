@@ -1,4 +1,4 @@
-<h2 align="center"><img src="./docs/assets/logo.png" style="height:1em; width:auto; vertical-align:middle"/> Maze: A Distributed Framework for LLM Agents</h2>
+<h2 align="center"><img src="https://cdn.jsdelivr.net/gh/maze-agent/Maze@1a2959e23ac893abdad6c84530b6a1c1f936c523/docs/assets/logo.png" height="22" alt=""> Maze: A Distributed Framework for LLM Agents</h2>
 
 <p align="center">
     <a href="https://mazeagent.net/">
@@ -46,6 +46,8 @@ Python SDK / LangGraph / Workbench / App Spec
 
 ## News
 
+- **2026-12** 🎉 Our paper, [Maze: A Distributed Framework for Large Language Model Agents](https://www.computer.org/csdl/proceedings-article/sc/2026/478900b370/2lkuAntBMac), is now available in the **SC26 proceedings**. [PDF](https://www.computer.org/csdl/pds/api/csdl/proceedings/download-article/2lkuAntBMac/pdf) · [BibTeX](#citation)
+- **2026-12** This update aligns HACS with our SC26 paper by measuring wait time from workflow submission. It also refines memory-aware GPU sharing, worker prewarming, and history-based runtime estimation.
 - **2026-08**: Maze consolidated SDK, LangGraph, and Workbench DAG execution around Core-owned Runs and the `maze.workflow/v1` contract. Workbench added switchable server-side workspaces, workflow and file management, concurrent submission and cross-workspace Run inspection, and four GAIA workflow templates. Scheduler-managed local model execution was validated with both vLLM and Transformers, including automatic deployment, explicit model-wait state, cancellation, and deterministic GPU cleanup.
 - **2026-07**: Maze introduced paper-aligned heterogeneous `gpu/cpu/io` queues, pluggable `FCFS` and `HACS` scheduling, observed-runtime estimates, richer queue diagnostics, and warm standby workers. Distributed execution was hardened with worker re-registration, run-level deadlines, explicit scheduler-failure states, and restart-safe Run discovery. The Maze research paper was accepted to SC26.
 - **2026-06**: Maze added unified Run operations, content-addressed artifacts, local model routing, cluster management, and runtime fault-tolerance traces.
@@ -349,28 +351,50 @@ The `Runs` console keeps active and completed Runs inspectable after submission,
 
 ### Workflow Design
 
-![Maze Workbench workflow design](./docs/imgs/workbench/maze_resource_mix_demo.png)
+<p align="center">
+  <a href="./docs/imgs/workbench/maze_resource_mix_demo.png">
+    <img src="https://cdn.jsdelivr.net/gh/maze-agent/Maze@1a2959e23ac893abdad6c84530b6a1c1f936c523/docs/imgs/workbench/maze_resource_mix_demo.png" alt="Maze Workbench workflow design" width="100%">
+  </a>
+</p>
 
 ### Run Inspection
 
-![Maze Workbench run inspection](./docs/imgs/workbench/maze_runs.png)
+<p align="center">
+  <a href="./docs/imgs/workbench/maze_runs.png">
+    <img src="https://cdn.jsdelivr.net/gh/maze-agent/Maze@1a2959e23ac893abdad6c84530b6a1c1f936c523/docs/imgs/workbench/maze_runs.png" alt="Maze Workbench run inspection" width="100%">
+  </a>
+</p>
 
 ### Cluster Resources
 
-![Maze Workbench cluster resources](./docs/imgs/workbench/maze_cluster_resources.png)
+<p align="center">
+  <a href="./docs/imgs/workbench/maze_cluster_resources.png">
+    <img src="https://cdn.jsdelivr.net/gh/maze-agent/Maze@1a2959e23ac893abdad6c84530b6a1c1f936c523/docs/imgs/workbench/maze_cluster_resources.png" alt="Maze Workbench cluster resources" width="100%">
+  </a>
+</p>
 
 For detailed usage, see the [Maze documentation](https://maze-doc-new.readthedocs.io/en/latest/).
 
 ## Citation
 
-Please cite our work if you find the project useful:
+If you use Maze in your research, please cite our [SC26 paper](https://www.computer.org/csdl/proceedings-article/sc/2026/478900b370/2lkuAntBMac).
 
 ```bibtex
 @inproceedings{gu2026maze,
-  title     = {Maze: A Distributed Framework for Large Language Model Agents},
-  author    = {Jing Gu and Zhuang Xing and Yiheng Yang and Bowen Lv and Jiale Wang and Shuo Yuan and Zijin Chen and Jin Zhao and Pengfei Zuo and Long Zheng and Xiaofei Liao and Hai Jin and Qinbin Li},
-  booktitle = {Proceedings of the International Conference for High Performance Computing, Networking, Storage and Analysis},
-  year      = {2026}
+  title     = {{Maze}: A Distributed Framework for Large
+               Language Model Agents},
+  author    = {Gu, Jing and Xing, Zhuang and Yang, Yiheng and
+               Lv, Bowen and Wang, Jiale and Yuan, Shuo and
+               Chen, Zijin and Zhao, Jin and Zuo, Pengfei and
+               Zheng, Long and Liao, Xiaofei and Jin, Hai and
+               Li, Qinbin},
+  booktitle = {SC26: International Conference for High Performance
+               Computing, Networking, Storage and Analysis},
+  year      = {2026},
+  month     = nov,
+  pages     = {1388--1402},
+  publisher = {IEEE Computer Society},
+  doi       = {10.1109/SC51908.2026.00088}
 }
 ```
 
