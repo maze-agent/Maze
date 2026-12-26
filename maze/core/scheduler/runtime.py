@@ -13,6 +13,7 @@ from maze.core.workflow.resources import (
     require_schedulable_resources,
     to_internal_scheduler_resources,
 )
+from maze.core.workflow.workflow import _uses_local_generation
 
 
 DEFAULT_MAX_RETRIES = 1
@@ -23,6 +24,7 @@ class SelectedNode():
         self.node_id = node_id
         self.node_ip = node_ip
         self.gpu_id = gpu_id
+        self.gpu_fraction = 1.0
 
 def _normalize_max_retries(max_retries: int | None) -> int:
     if max_retries is None:
@@ -81,6 +83,10 @@ class TaskRuntime():
         self.model_route: Dict[str, Any] | None = None
         self.model_resource_observer: Dict[str, Any] | None = None
         self.code_str: str = code_str
+        self.direct_inference = (
+            self.task_kind == "gpu" and not self.model_anchor
+            and _uses_local_generation(code_str or "")
+        )
         self.code_ser: str = code_ser 
         self.file_context: Dict[str, Any] | None = file_context
         self.max_retries = _normalize_max_retries(max_retries)
@@ -170,6 +176,7 @@ class WorkflowRuntime():
     def __init__(self,workflow_id):
         self.workflow_id: str = workflow_id
         self.tasks: Dict[str, TaskRuntime] = {}
+        self.completed_value_tasks = 0
         self.ref_to_taskid = {}
  
     def add_task(self, task:TaskRuntime):
@@ -209,6 +216,8 @@ class WorkflowRuntime():
         return running_task_refs
 
     def set_task_result(self, task:TaskRuntime,result:Dict):
+        if task.status != "finished" and task.scheduling_context.get("is_value_task"):
+            self.completed_value_tasks += 1
         self.tasks[task.task_id].result = result
         self.tasks[task.task_id].status = "finished"
 
@@ -233,6 +242,10 @@ class WorkflowRuntimeManager():
         self.workflows = {}
         self.ref_to_workflow_id = {}
         self.standby_worker_pool = standby_worker_pool
+
+    def completed_value_tasks(self, workflow_id: str) -> int:
+        workflow = self.workflows.get(workflow_id)
+        return workflow.completed_value_tasks if workflow is not None else 0
     
     def _get_workflow_by_ref(self, ref):
         if ref not in self.ref_to_workflow_id:
@@ -387,7 +400,7 @@ class WorkflowRuntimeManager():
                 "scheduling_strategy": ray.util.scheduling_strategies.NodeAffinitySchedulingStrategy(node_id=node.node_id, soft=False),
             }
             if node.gpu_id is not None:
-                options["num_gpus"] = task.scheduler_resources["gpu"]
+                options["num_gpus"] = node.gpu_fraction
             task_runner = remote_gpu_task_runner if node.gpu_id is not None else remote_task_runner
             result_ref = task_runner.options(**options).remote(
                 code_str=task.code_str,

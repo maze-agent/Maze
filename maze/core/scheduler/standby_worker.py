@@ -33,6 +33,7 @@ class StandbyWorkerLease:
     node_id: str
     worker_type: str
     actor: Any
+    ready_at_acquire: bool | None = None
 
 
 @ray.remote(**STANDBY_WORKER_RESOURCE_OPTIONS)
@@ -59,6 +60,7 @@ class StandbyWorker:
                 self.warmup_errors.append({"module": module_name, "error": str(exc)})
 
     def _warm_gpu_modules_without_vram(self):
+        os.environ["CUDA_VISIBLE_DEVICES"] = ""
         for module_name in ("torch", "transformers"):
             try:
                 __import__(module_name)
@@ -114,6 +116,8 @@ class StandbyWorkerPoolManager:
         self.actor_killer = actor_killer or ray.kill
         self.node_workers: Dict[str, Dict[str, list[Any]]] = {}
         self.busy_worker_ids: set[int] = set()
+        self._warmups = {}
+        self._pending_cleanup: dict[int, StandbyWorkerLease] = {}
 
     @classmethod
     def from_env(cls):
@@ -126,49 +130,71 @@ class StandbyWorkerPoolManager:
         return cls(pool_sizes=sizes, enabled=enabled)
 
     def _start_actor(self, node_id: str, worker_type: str):
-        return StandbyWorker.options(
+        actor = StandbyWorker.options(
             scheduling_strategy=ray.util.scheduling_strategies.NodeAffinitySchedulingStrategy(
                 node_id=node_id,
-                soft=True,
+                soft=worker_type != "gpu",
             ),
         ).remote(node_id=node_id, worker_type=worker_type)
+        if worker_type == "gpu":
+            try:
+                self._warmups[id(actor)] = actor.ping.remote().future()
+            except Exception:
+                self._retire(StandbyWorkerLease(node_id, worker_type, actor))
+                raise
+        return actor
+
+    def _retire(self, lease: StandbyWorkerLease):
+        actor_id = id(lease.actor)
+        self._warmups.pop(actor_id, None)
+        self.busy_worker_ids.discard(actor_id)
+        try:
+            self.actor_killer(lease.actor)
+        except Exception:
+            # Keep the handle out of circulation until maintenance can retry.
+            self._pending_cleanup[actor_id] = lease
+        else:
+            self._pending_cleanup.pop(actor_id, None)
+
+    def _resize(self, node_id: str, worker_type: str, workers: list[Any]):
+        target = self.pool_sizes.get(worker_type, 0) if self.enabled else 0
+        idle = [actor for actor in workers if id(actor) not in self.busy_worker_ids]
+        # A GPU worker is single-use. Keep its replacement warming during execution.
+        if worker_type != "gpu":
+            target = max(0, target - (len(workers) - len(idle)))
+        for actor in reversed(idle[target:]):
+            workers.remove(actor)
+            self._retire(StandbyWorkerLease(node_id, worker_type, actor))
+        if any(
+            lease.node_id == node_id and lease.worker_type == worker_type
+            for lease in self._pending_cleanup.values()
+        ):
+            return
+        for _ in range(target - len(idle)):
+            try:
+                workers.append(self.actor_factory(node_id, worker_type))
+            except Exception:
+                # A failed refill must not invalidate the current lease.
+                break
 
     def ensure_for_nodes(self, nodes: Dict[str, Any]):
-        if not self.enabled:
-            return
-
+        for lease in list(self._pending_cleanup.values()):
+            self._retire(lease)
         live_node_ids = set(nodes)
         for stale_node_id in set(self.node_workers) - live_node_ids:
             self.remove_node(stale_node_id)
 
-        for node_id in sorted(live_node_ids):
+        for node_id in sorted(live_node_ids if self.enabled else self.node_workers):
             worker_groups = self.node_workers.setdefault(node_id, {})
-            for worker_type, target_count in self.pool_sizes.items():
+            for worker_type in self.pool_sizes:
                 workers = worker_groups.setdefault(worker_type, [])
-                while len(workers) < target_count:
-                    workers.append(self.actor_factory(node_id, worker_type))
-                while len(workers) > target_count:
-                    removable = next(
-                        (actor for actor in reversed(workers) if id(actor) not in self.busy_worker_ids),
-                        None,
-                    )
-                    if removable is None:
-                        break
-                    workers.remove(removable)
-                    try:
-                        self.actor_killer(removable)
-                    except Exception:
-                        pass
+                self._resize(node_id, worker_type, workers)
 
     def remove_node(self, node_id: str):
         worker_groups = self.node_workers.pop(node_id, {})
-        for workers in worker_groups.values():
+        for worker_type, workers in worker_groups.items():
             for actor in workers:
-                self.busy_worker_ids.discard(id(actor))
-                try:
-                    self.actor_killer(actor)
-                except Exception:
-                    pass
+                self._retire(StandbyWorkerLease(node_id, worker_type, actor))
 
     def acquire(self, node_id: str, task_kind: str) -> StandbyWorkerLease | None:
         if not self.enabled:
@@ -176,13 +202,30 @@ class StandbyWorkerPoolManager:
 
         worker_type = (task_kind or "cpu").strip().lower()
         workers = self.node_workers.get(node_id, {}).get(worker_type, [])
-        for actor in workers:
-            actor_id = id(actor)
-            if actor_id in self.busy_worker_ids:
+        selected = None
+        for actor in list(workers):
+            if id(actor) in self.busy_worker_ids:
                 continue
-            self.busy_worker_ids.add(actor_id)
-            return StandbyWorkerLease(node_id=node_id, worker_type=worker_type, actor=actor)
-        return None
+            warmup = self._warmups.get(id(actor))
+            if warmup is not None and warmup.done() and (
+                warmup.cancelled() or warmup.exception() is not None
+            ):
+                workers.remove(actor)
+                self._retire(StandbyWorkerLease(node_id, worker_type, actor))
+                continue
+            if warmup is None or warmup.done():
+                selected = actor
+                break
+            if selected is None:
+                selected = actor
+        if selected is None:
+            return None
+        self.busy_worker_ids.add(id(selected))
+        future = self._warmups.pop(id(selected), None)
+        ready = future.done() if future is not None else None
+        if worker_type == "gpu":
+            self._resize(node_id, worker_type, workers)
+        return StandbyWorkerLease(node_id, worker_type, selected, ready)
 
     def release(self, lease: StandbyWorkerLease | None, *, discard: bool = False):
         if lease is None:
@@ -190,7 +233,7 @@ class StandbyWorkerPoolManager:
         actor = lease.actor
         self.busy_worker_ids.discard(id(actor))
 
-        if not discard and lease.worker_type != "gpu":
+        if self.enabled and not discard and lease.worker_type != "gpu":
             return
 
         workers = self.node_workers.get(lease.node_id, {}).get(lease.worker_type)
@@ -201,17 +244,8 @@ class StandbyWorkerPoolManager:
         except ValueError:
             return
 
-        try:
-            self.actor_killer(actor)
-        except Exception:
-            pass
-
-        target_count = self.pool_sizes.get(lease.worker_type, 0)
-        while self.enabled and len(workers) < target_count:
-            try:
-                workers.append(self.actor_factory(lease.node_id, lease.worker_type))
-            except Exception:
-                break
+        self._retire(lease)
+        self._resize(lease.node_id, lease.worker_type, workers)
 
     def _execution_snapshot(self):
         nodes = {}

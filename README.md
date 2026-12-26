@@ -123,6 +123,10 @@ maze start --head \
 
 HACS refreshes ready-task priorities at dispatch time and uses completed workflow durations to maintain its DCT EMA.
 
+Both static and dynamic scores use the age of the workflow. The FIFO starvation safeguard uses only time in the resource queue. Static workflows count remaining inference operations across parallel branches. A model anchor or the HTTP input pair `model` and `base_url` identifies an inference call. An HTTP caller can keep its CPU allocation while the model service owns the GPU.
+
+For the duration term, Maze retrieves successful executions with the same task, model and service identity. It compares existing input-size and generation-budget buckets, then takes the median of up to five recent nearest matches. On a miss it falls back to the task-kind EMA and then a default. The bounded in-memory history is seeded from recent static runs when Core starts. Queue diagnostics report `task_history` for a match.
+
 | Environment variable | Default | Constraint |
 | --- | ---: | --- |
 | `MAZE_HACS_ALPHA` | `2` | greater than 0 |
@@ -131,10 +135,16 @@ HACS refreshes ready-task priorities at dispatch time and uses completed workflo
 | `MAZE_HACS_DCT_EMA_ALPHA` | `0.2` | greater than 0 and at most 1 |
 | `MAZE_HACS_STARVATION_SECONDS` | `600` | greater than 0 |
 
-Warm standby workers are enabled by default. Disable standby creation and execution together with:
+Warm standby workers are enabled by default. GPU workers are single-use. Maze starts a replacement when a worker is leased so imports overlap with the current task. `MAZE_STANDBY_GPU_WORKERS` sets the number of idle or warming GPU workers per node (default 1). Each worker consumes host memory. Disable standby creation and execution together with:
 
 ```bash
 MAZE_STANDBY_WORKERS_ENABLED=0 maze start --head --port 8000
+```
+
+For direct Transformers generation on dedicated single-GPU nodes, set `MAZE_GPU_MAX_CONCURRENCY` on the head to opt in to sharing (default 1, exclusive). Maze checks both the per-device task count and estimated VRAM, leaving 10% of device capacity in reserve for shared execution. A larger task can still run alone. The limit is an admission policy and cannot enforce memory isolation. Use it only after checking peak memory on the target cards. Unrecognized GPU code, multi-GPU nodes and managed model instances stay exclusive.
+
+```bash
+MAZE_GPU_MAX_CONCURRENCY=3 MAZE_STANDBY_GPU_WORKERS=3 maze start --head --scheduling-algorithm HACS
 ```
 
 ## Workflows

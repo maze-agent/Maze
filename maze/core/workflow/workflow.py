@@ -1,3 +1,4 @@
+import ast
 from networkx.classes.digraph import DiGraph
 from typing import Any,List
 from maze.core.workflow.task import CodeTask
@@ -8,6 +9,51 @@ import time
 from maze.core.scheduler.strategy import DEFAULT_PREDICTED_DURATION_SECONDS
 
 HACS_TASK_TYPE_AVG_TIMES = dict(DEFAULT_PREDICTED_DURATION_SECONDS)
+
+
+def _uses_local_generation(code: str) -> bool:
+    """Recognize a loaded model generating tokens without a serving endpoint."""
+    try:
+        tree = ast.parse(code)
+    except (SyntaxError, ValueError):
+        return False
+
+    def model_load(node):
+        while isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            fn = node.func
+            if fn.attr == "from_pretrained":
+                cls = getattr(fn.value, "id", None) or getattr(fn.value, "attr", "")
+                return cls.startswith("AutoModel") or cls.endswith(
+                    ("ForCausalLM", "ForConditionalGeneration", "ForSeq2SeqLM")
+                )
+            if fn.attr not in {"to", "cuda", "half", "bfloat16", "eval"}:
+                break
+            node = fn.value
+        return False
+
+    names = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Assign, ast.AnnAssign)) and model_load(node.value):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            names.update(t.id for t in targets if isinstance(t, ast.Name))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "generate":
+            owner = node.func.value
+            if model_load(owner) or (isinstance(owner, ast.Name) and owner.id in names):
+                return True
+    return False
+
+
+def _is_inference_task(task: CodeTask) -> bool:
+    anchor = task.model_anchor or {}
+    if anchor.get("local_model") or anchor.get("model"):
+        return True
+    # HTTP inference callers use a CPU lease while the service owns the GPU.
+    params = (task.task_input or {}).get("input_params") or {}
+    if {"model", "base_url"} <= {param.get("key") for param in params.values()}:
+        return True
+    return task.task_kind == "gpu" and _uses_local_generation(task.code_str or "")
+
 
 class Workflow:
     def __init__(self, id: str):
@@ -65,19 +111,24 @@ class Workflow:
         if strategy != "HACS":
             return
 
+        total_gpu_tasks = 0
         total_value_tasks = 0
         for node in self.graph.nodes:
             task_type = self._get_task_type(node)
+            is_value_task = _is_inference_task(self.tasks[node])
+            self.graph.nodes[node]["is_value_task"] = is_value_task
             self.graph.nodes[node]["task_type"] = task_type
             self.graph.nodes[node]["task_kind"] = task_type
             self.graph.nodes[node]["pred_time"] = HACS_TASK_TYPE_AVG_TIMES[task_type]
             self.graph.nodes[node]["predicted_duration"] = HACS_TASK_TYPE_AVG_TIMES[task_type]
             self.graph.nodes[node]["prediction_source"] = "task_kind_default"
             if task_type == "gpu":
+                total_gpu_tasks += 1
+            if is_value_task:
                 total_value_tasks += 1
 
-        self.graph.graph["total_gpu_tasks"] = total_value_tasks
-        self.graph.graph["remaining_gpu_tasks"] = total_value_tasks
+        self.graph.graph["total_gpu_tasks"] = total_gpu_tasks
+        self.graph.graph["remaining_gpu_tasks"] = total_gpu_tasks
         self.graph.graph["total_value_tasks"] = total_value_tasks
         self.graph.graph["remaining_value_tasks"] = total_value_tasks
 
@@ -108,9 +159,10 @@ class Workflow:
         if task_id not in self.tasks:
             raise ValueError(f"Task {task_id} not found in workflow.")
         
-        self.remaining_task_num -= 1
-
         task = self.tasks[task_id]
+        if task.completed:
+            return []
+        self.remaining_task_num -= 1
         task.completed = True
         task.finish_time = time.time()
 
@@ -118,6 +170,7 @@ class Workflow:
             remaining_gpu_tasks = self.graph.graph.get("remaining_gpu_tasks", 0)
             if remaining_gpu_tasks > 0:
                 self.graph.graph["remaining_gpu_tasks"] = remaining_gpu_tasks - 1
+        if strategy == "HACS" and self.graph.nodes[task_id].get("is_value_task"):
             remaining_value_tasks = self.graph.graph.get("remaining_value_tasks", 0)
             if remaining_value_tasks > 0:
                 self.graph.graph["remaining_value_tasks"] = remaining_value_tasks - 1

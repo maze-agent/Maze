@@ -422,9 +422,11 @@ class MaPath:
         self._scheduler_failure_handled: tuple[int | None, int | None] | None = None
 
         self.global_metrics = GlobalMetrics()
-        self.global_metrics.rebuild(self.static_run_store.list_runs())
+        snapshots = self.static_run_store.list_runs()
+        self.global_metrics.rebuild(snapshots)
         self.resource_history = ResourceHistoryStore()
         self.runtime_estimator = RuntimeEstimator()
+        self.runtime_estimator.restore(snapshots)
 
     def cleanup(self):
         '''
@@ -1137,7 +1139,7 @@ class MaPath:
         return {
             "mode": "static",
             "workflow_id": submit_id,
-            "workflow_submitted_time": workflow.graph.graph.get("submission_time") or time.time(),
+            "workflow_submitted_time": workflow.graph.graph.get("submission_time", time.time()),
             "task_id": task_id,
             "task_kind": task_kind,
             "predicted_duration": predicted_duration,
@@ -1147,6 +1149,7 @@ class MaPath:
             "code_hash": prediction.code_hash,
             "n_desc": node_info.get("n_desc", 0),
             "n_anc": node_info.get("n_anc", 0),
+            "is_value_task": node_info.get("is_value_task", False),
             "total_value_tasks": workflow.graph.graph.get("total_value_tasks", 0),
             "remaining_value_tasks": workflow.graph.graph.get("remaining_value_tasks", 0),
         }
@@ -1204,6 +1207,7 @@ class MaPath:
         data = task.to_json()
         data["workflow_id"] = submit_id
         self._prepare_task_resources(data)
+        task.resource_context = data["resource_context"]
 
         if file_context and file_context.get("enabled"):
             task_node_ids = file_context.get("task_node_ids") or {}
@@ -2808,6 +2812,7 @@ class MaPath:
         data = task.to_json()
         data['workflow_id'] = task.workflow_id
         self._prepare_task_resources(data)
+        task.resource_context = data["resource_context"]
         file_context = dynamic_run.file_context
         if file_context and file_context.get("enabled"):
             parent_task_ids = sorted(dynamic_run.task_parents.get(task.task_id, set()))

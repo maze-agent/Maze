@@ -18,6 +18,7 @@ class CodeTask():
         self.declared_resources = None
         self.effective_resources = None
         self.resource_decision = None
+        self.resource_context = None
         self.task_input = None
         self.task_output = None
         self.code_str = None

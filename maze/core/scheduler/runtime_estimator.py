@@ -2,16 +2,24 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import time
+from collections import OrderedDict, deque
 from dataclasses import dataclass
+from statistics import median
 from typing import Any, Dict, Tuple
 
+from maze.core.resource_policy import ResourceContext, context_for_task
 from maze.core.scheduler.strategy import DEFAULT_PREDICTED_DURATION_SECONDS
 
 
 PREDICTION_SOURCE_DEFAULT = "task_kind_default"
 PREDICTION_SOURCE_TASK_KIND_EMA = "task_kind_ema"
-PREDICTION_SOURCE_TASK_CODE_EMA = "task_code_ema"
+PREDICTION_SOURCE_HISTORY = "task_history"
+MAX_GROUPS = 1024
+HISTORY_PER_GROUP = 64
+NEIGHBORS = 5
+MAX_BUCKET_DISTANCE = 2
 
 
 def _normalize_task_kind(task_kind: Any) -> str:
@@ -19,53 +27,60 @@ def _normalize_task_kind(task_kind: Any) -> str:
     return value if value in DEFAULT_PREDICTED_DURATION_SECONDS else "cpu"
 
 
-def _stable_normalize(value: Any) -> Any:
-    if value is None or isinstance(value, (str, int, float, bool)):
-        return value
-    if isinstance(value, bytes):
-        return {
-            "__bytes_sha256": hashlib.sha256(value).hexdigest(),
-            "length": len(value),
-        }
-    if isinstance(value, dict):
-        return {
-            str(key): _stable_normalize(value[key])
-            for key in sorted(value.keys(), key=lambda item: str(item))
-        }
-    if isinstance(value, (list, tuple)):
-        return [_stable_normalize(item) for item in value]
-    if isinstance(value, set):
-        normalized = [_stable_normalize(item) for item in value]
-        return sorted(normalized, key=lambda item: repr(item))
-    return repr(value)
+def _history_key(context: ResourceContext, name: str, inputs) -> str:
+    # The resource identity is a code digest for tasks and a checkpoint digest
+    # for managed models. Separate model endpoints and operations in both cases.
+    service = {}
+    for param in inputs:
+        key = param.get("key") or param.get("name")
+        value = param.get("value")
+        if key in ("model", "base_url") and param.get("input_schema") == "from_user" and isinstance(value, str):
+            service[key] = value.rstrip("/")
+    identity = (context.scope, context.identity, context.backend, context.dtype, name,
+                service.get("model"), service.get("base_url"))
+    return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
 
-def _stable_hash(payload: Dict[str, Any]) -> str:
-    encoded = json.dumps(
-        _stable_normalize(payload),
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
+def _task_history_key(task: Any):
+    inputs = getattr(task, "task_input", None) or {}
+    raw = getattr(task, "resource_context", None)
+    if raw:
+        context = ResourceContext.from_dict(raw)
+    else:
+        code_str = getattr(task, "code_str", None)
+        code_ser = getattr(task, "code_ser", None)
+        anchor = getattr(task, "model_anchor", None)
+        if not (code_str or code_ser or anchor):
+            return None, ()
+        context = context_for_task(
+            code_str=code_str, code_ser=code_ser, task_input=inputs, model_anchor=anchor
+        )
+    key = _history_key(context, getattr(task, "task_name", ""), inputs.get("input_params", {}).values())
+    return key, context.features
 
 
-def code_hash_for_task(task: Any) -> str | None:
-    code_str = getattr(task, "code_str", None)
-    code_ser = getattr(task, "code_ser", None)
-    task_input = getattr(task, "task_input", None)
-
-    payload = {
-        "code_str": code_str,
-        "code_ser": code_ser,
-        "task_input": task_input,
-    }
-    if task_input is None and hasattr(task, "args"):
-        payload["args"] = getattr(task, "args", None)
-        payload["kwargs"] = getattr(task, "kwargs", None)
-
-    if all(value is None for value in payload.values()):
-        return None
-    return _stable_hash(payload)
+def _nearest(history, features):
+    # ResourceContext already groups sizes into powers of two. Match only
+    # comparable dimensions, preferring the newest observations at equal distance.
+    samples = []
+    best = MAX_BUCKET_DISTANCE
+    for previous, duration in reversed(history):
+        if len(previous) != len(features):
+            continue
+        distance = 0
+        for (key, value), (other_key, other) in zip(features, previous):
+            if key != other_key:
+                break
+            distance += abs(value.bit_length() - other.bit_length())
+        else:
+            if distance < best:
+                best = distance
+                samples.clear()
+            if distance == best and len(samples) < NEIGHBORS:
+                samples.append(duration)
+                if best == 0 and len(samples) == NEIGHBORS:
+                    break
+    return samples
 
 
 @dataclass
@@ -103,6 +118,7 @@ class RuntimeObservation:
     code_hash: str | None
     duration_seconds: float
     success: bool
+    features: tuple[tuple[str, int], ...] = ()
 
 
 class RuntimeEstimator:
@@ -115,20 +131,19 @@ class RuntimeEstimator:
         self.defaults = dict(defaults or DEFAULT_PREDICTED_DURATION_SECONDS)
         self.alpha = float(alpha)
         self.kind_profiles: Dict[str, EMAProfile] = {}
-        self.code_profiles: Dict[Tuple[str, str], EMAProfile] = {}
+        self.history: OrderedDict[Tuple[str, str], deque] = OrderedDict()
 
     def predict(self, task: Any) -> RuntimePrediction:
         task_kind = _normalize_task_kind(getattr(task, "task_kind", None))
-        code_hash = code_hash_for_task(task)
-
+        code_hash, features = _task_history_key(task)
         if code_hash is not None:
-            code_profile = self.code_profiles.get((task_kind, code_hash))
-            if code_profile is not None and code_profile.sample_count > 0:
+            samples = _nearest(self.history.get((task_kind, code_hash), ()), features)
+            if samples:
                 return RuntimePrediction(
-                    predicted_duration=code_profile.ema_duration,
-                    prediction_source=PREDICTION_SOURCE_TASK_CODE_EMA,
-                    confidence=code_profile.confidence,
-                    sample_count=code_profile.sample_count,
+                    predicted_duration=median(samples),
+                    prediction_source=PREDICTION_SOURCE_HISTORY,
+                    confidence=len(samples) / NEIGHBORS,
+                    sample_count=len(samples),
                     task_kind=task_kind,
                     code_hash=code_hash,
                 )
@@ -157,7 +172,7 @@ class RuntimeEstimator:
         if not observation.success:
             return
         duration_seconds = float(observation.duration_seconds)
-        if duration_seconds <= 0:
+        if not math.isfinite(duration_seconds) or duration_seconds <= 0:
             return
 
         task_kind = _normalize_task_kind(observation.task_kind)
@@ -165,15 +180,42 @@ class RuntimeEstimator:
         kind_profile.update(duration_seconds, self.alpha)
 
         if observation.code_hash:
-            code_profile = self.code_profiles.setdefault((task_kind, observation.code_hash), EMAProfile())
-            code_profile.update(duration_seconds, self.alpha)
+            key = (task_kind, observation.code_hash)
+            if key not in self.history:
+                if len(self.history) >= MAX_GROUPS:
+                    self.history.popitem(last=False)
+                self.history[key] = deque(maxlen=HISTORY_PER_GROUP)
+            self.history.move_to_end(key)
+            self.history[key].append((observation.features, duration_seconds))
 
     def observe_task(self, task: Any, duration_seconds: float, *, success: bool = True) -> None:
-        self.observe(
-            RuntimeObservation(
-                task_kind=_normalize_task_kind(getattr(task, "task_kind", None)),
-                code_hash=code_hash_for_task(task),
-                duration_seconds=duration_seconds,
-                success=success,
-            )
-        )
+        if not success:
+            return
+        code_hash, features = _task_history_key(task)
+        self.observe(RuntimeObservation(
+            task_kind=_normalize_task_kind(getattr(task, "task_kind", None)),
+            code_hash=code_hash,
+            duration_seconds=duration_seconds,
+            success=True,
+            features=features,
+        ))
+
+    def restore(self, snapshots) -> None:
+        """Reuse recent static run records already read at startup, oldest first."""
+        for run in reversed(snapshots[:MAX_GROUPS]):
+            for task in (run.get("task_nodes") or {}).values():
+                if task.get("status") != "succeeded":
+                    continue
+                raw = (task.get("schedule_decision") or {}).get("resource_context")
+                if not raw:
+                    continue
+                try:
+                    context = ResourceContext.from_dict(raw)
+                    key = _history_key(context, task.get("task_name", ""), task.get("inputs") or ())
+                    ms = task.get("duration_ms")
+                    duration = float(ms) / 1000 if ms is not None else float(task["duration_seconds"])
+                except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
+                    continue  # Incomplete or older snapshots must not prevent startup.
+                self.observe(RuntimeObservation(
+                    task.get("task_kind"), key, duration, True, context.features
+                ))

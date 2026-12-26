@@ -287,7 +287,9 @@ class Scheduler():
         self.workflow_manager = WorkflowRuntimeManager(standby_worker_pool=self.standby_worker_pool)
         self.resource_recovery = RecoveryCoordinator()
 
-        self.scheduling_strategy = create_scheduling_strategy(strategy)
+        self.scheduling_strategy = create_scheduling_strategy(
+            strategy, completed_value_tasks=self.workflow_manager.completed_value_tasks
+        )
         self.strategy = self.scheduling_strategy.name
         self.task_queues = HeterogeneousTaskQueues(self.scheduling_strategy)
         self._model_waiting: Dict[tuple[str, str], List[QueuedTask]] = {}
@@ -2207,6 +2209,10 @@ class Scheduler():
             self._stopped_workflows().discard(task.workflow_id)
             if repair_action["type"] == "resource_reanchor":
                 task.failed_model_route = failed_route
+                # Do not colocate new work with an OOM attempt until cleanup is confirmed.
+                lease = self.resource_manager.active_leases.get(task.lease_id)
+                if lease and lease.get("shared_gpu"):
+                    lease["shared_gpu"] = False
                 try:
                     cleanup = self._resource_cleanup(task, repair_action)
                     self.resource_recovery.submit(task, error, repair_action, cleanup)
@@ -2358,6 +2364,10 @@ class Scheduler():
                 dispatch_id=dispatch_id,
                 lease_id=selection.lease_id,
             )
+            if task.task_kind == "gpu":
+                selection.decision["execution_backend"] = task.execution_backend
+                if task.standby_worker_lease is not None:
+                    selection.decision["standby_ready_at_acquire"] = task.standby_worker_lease.ready_at_acquire
             task.dispatch_published = False
         except Exception:
             self.resource_manager.release_lease(selection.lease_id)
@@ -2877,6 +2887,7 @@ class Scheduler():
                         task_need_resources=self._task_execution_resources(
                             self.cur_ready_task
                         ),
+                        share_gpu=self.cur_ready_task.direct_inference,
                         model_anchor=(
                             None
                             if getattr(self.cur_ready_task, "model_route", None)

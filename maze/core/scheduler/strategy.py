@@ -5,7 +5,7 @@ import os
 import threading
 import time
 from enum import Enum
-from typing import Any, Dict, Tuple
+from typing import Any, Callable, Dict, Tuple
 
 
 EPSILON = 1e-3
@@ -158,7 +158,9 @@ class HacsSchedulingStrategy(SchedulingStrategy):
         initial_avg_completion_seconds: float = DEFAULT_AVG_COMPLETION_SECONDS,
         completion_ema_alpha: float = HACS_COMPLETION_EMA_ALPHA,
         starvation_seconds: float = HACS_STARVATION_SECONDS,
+        completed_value_tasks: Callable[[str], int] | None = None,
     ):
+        self._completed_value_tasks = completed_value_tasks
         self.alpha = _positive_float(alpha, "HACS alpha")
         self.beta = _positive_float(beta, "HACS beta")
         if self.beta <= 1:
@@ -259,17 +261,19 @@ class HacsSchedulingStrategy(SchedulingStrategy):
             _float_value(context.get("remaining_value_tasks"), 0.0),
         )
 
+        # HACS ages the entire workflow. Queue age only triggers the FIFO safeguard.
+        normalized_wait = workflow_wait_time / (self.alpha * avg_completion)
         if mode == "static":
+            # Parallel branches can finish while this task is queued or waiting for a model.
+            if self._completed_value_tasks and "total_value_tasks" in context:
+                completed = self._completed_value_tasks(context["workflow_id"])
+                remaining_value_tasks = max(0, context["total_value_tasks"] - completed)
             topological_weight = math.log2(2.0 + 2.0 * n_desc)
-            phi = (
-                queue_wait_time / (self.alpha * avg_completion)
-            ) - remaining_value_tasks
+            phi = normalized_wait - remaining_value_tasks
             value_multiplier = _safe_power(self.beta, phi)
             hacs_score = (topological_weight * value_multiplier) / predicted_duration
         else:
-            topological_weight = n_anc + (
-                queue_wait_time / (self.alpha * avg_completion)
-            )
+            topological_weight = n_anc + normalized_wait
             value_multiplier = 1.0
             phi = 0.0
             hacs_score = topological_weight / predicted_duration
@@ -320,10 +324,15 @@ class HacsSchedulingStrategy(SchedulingStrategy):
         return metadata
 
 
-def create_scheduling_strategy(strategy: str | SchedulingAlgorithm | None) -> SchedulingStrategy:
+def create_scheduling_strategy(
+    strategy: str | SchedulingAlgorithm | None,
+    *,
+    completed_value_tasks: Callable[[str], int] | None = None,
+) -> SchedulingStrategy:
     algorithm = normalize_scheduling_algorithm(strategy)
     if algorithm is SchedulingAlgorithm.HACS:
         return HacsSchedulingStrategy(
+            completed_value_tasks=completed_value_tasks,
             alpha=_configured_float(
                 HACS_ALPHA_ENV,
                 HACS_ALPHA,

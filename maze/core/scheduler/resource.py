@@ -1,6 +1,7 @@
 import ray
 import time
 import logging
+import os
 import copy
 import uuid
 from typing import Any,List,Dict
@@ -127,6 +128,9 @@ class ResourceManager():
         self.head_node_ip = None
         self.nodes:Dict[str,Node] = {}
         self.active_leases: Dict[str, Dict[str, Any]] = {}
+        self.gpu_concurrency = int(os.environ.get("MAZE_GPU_MAX_CONCURRENCY", "1"))
+        if not 1 <= self.gpu_concurrency <= 10000:
+            raise ValueError("MAZE_GPU_MAX_CONCURRENCY must be between 1 and 10000")
         self.running_task_counts: Dict[str, int] = {}
         self.disabled_node_ids: set[str] = set()
         self.dag_context_manager = DAGContextManager()
@@ -516,6 +520,7 @@ class ResourceManager():
         task_need_resources:dict,
         *,
         reservation_kind: str = "task",
+        share_gpu: bool = False,
         model_anchor: Dict[str, Any] | None = None,
         workflow_id: str | None = None,
         run_id: str | None = None,
@@ -609,10 +614,37 @@ class ResourceManager():
             if gpu_need > 0:
                 gpu_options = []
                 available_gpu_count = 0
+                devices = node.available_resources.get("gpu_resource", {})
+                # A Ray fallback cannot bind a fractional lease to a particular
+                # device on a multi-GPU node. Keep those nodes exclusive.
+                shared = (
+                    self.gpu_concurrency > 1 and share_gpu and gpu_mem_need > 0
+                    and reservation_kind == "task" and not model_anchor
+                    and len(devices) == 1
+                )
                 for gpu_id,gpu_resource in node.available_resources.get("gpu_resource", {}).items():
                     gpu_count = gpu_resource.get('gpu_num', 0)
+                    free = gpu_resource.get("gpu_mem", 0)
+                    total = node.total_resources["gpu_resource"][gpu_id]
+                    if shared and total.get("gpu_capacity"):
+                        margin = (total["gpu_capacity"] + 9) // 10
+                        # Large tasks may still use an otherwise idle GPU alone.
+                        shared = gpu_mem_need <= total["gpu_mem"] - margin
+                    else:
+                        shared = False
+                    if shared:
+                        leases = [
+                            lease for lease in self.active_leases.values()
+                            if lease["node_id"] == node_id and lease["gpu_id"] == gpu_id
+                        ]
+                        if leases:
+                            gpu_count = int(
+                                len(leases) < self.gpu_concurrency
+                                and all(lease.get("shared_gpu") for lease in leases)
+                            )
+                        free -= margin
                     available_gpu_count += gpu_count
-                    if gpu_resource.get('gpu_mem', 0) >= gpu_mem_need and gpu_count >= gpu_need:
+                    if free >= gpu_mem_need and gpu_count >= gpu_need:
                         gpu_options.append(gpu_id)
 
                 if available_gpu_count < gpu_need:
@@ -641,6 +673,7 @@ class ResourceManager():
             }
             if selected_gpu_id is not None:
                 candidate["selected_gpu_id"] = selected_gpu_id
+                candidate["shared_gpu"] = shared
             candidates.append(candidate)
 
         runnable_candidates = [candidate for candidate in candidates if candidate["can_run"]]
@@ -712,16 +745,22 @@ class ResourceManager():
         self.nodes[node_id].available_resources['cpu_mem'] -= cpu_mem_need
         if gpu_id is not None:
             self.nodes[node_id].available_resources['gpu_resource'][gpu_id]['gpu_mem'] -= gpu_mem_need
-            self.nodes[node_id].available_resources['gpu_resource'][gpu_id]['gpu_num'] -= gpu_need
+            # A partially occupied device is unavailable to exclusive requests.
+            node.available_resources['gpu_resource'][gpu_id]['gpu_num'] = 0
         self.nodes[node_id].last_resource_update_time = time.time()
         if reservation_kind == "task":
             self.running_task_counts[node_id] = self.running_task_counts.get(node_id, 0) + 1
 
         context, context_created = self.dag_context_manager.record_selection(workflow_id, node_id, node.node_ip)
         selected_node = SelectedNode(node_id=node_id,node_ip=node.node_ip,gpu_id=gpu_id)
+        shared = selected_candidate.get("shared_gpu", False)
+        if shared:
+            selected_node.gpu_fraction = 1.0 / self.gpu_concurrency
+            decision["gpu_fraction"] = selected_node.gpu_fraction
         lease_id = str(uuid.uuid4())
         self.active_leases[lease_id] = {
             "lease_id": lease_id,
+            "shared_gpu": shared,
             "reservation_kind": reservation_kind,
             "run_id": run_id or workflow_id,
             "task_id": task_id,
@@ -895,6 +934,17 @@ class ResourceManager():
             removed_node_ids.append(existing_node_id)
 
         if node_id in self.nodes:
+            # Heartbeats report free MiB, already reduced by running tasks.
+            # Preserve the pre-lease budget until the last shared lease exits.
+            for lease in self.active_leases.values():
+                if lease.get("node_id") != node_id or not lease.get("shared_gpu"):
+                    continue
+                gid = lease["gpu_id"]
+                prior = self.nodes[node_id].total_resources["gpu_resource"].get(gid)
+                if prior and gid in gpu_resource:
+                    gpu_resource[gid]["gpu_mem"] = min(
+                        prior["gpu_mem"], gpu_resource[gid].get("gpu_capacity") or prior["gpu_mem"]
+                    )
             registration_status = self.nodes[node_id].update_registration(node_ip, resources, capabilities)
         else:
             self.nodes[node_id] = Node(node_id,node_ip,resources,resources,capabilities)
