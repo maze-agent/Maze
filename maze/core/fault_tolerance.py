@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 from typing import Any, Dict
 
+from maze.core.invocation import next_token_budget
 from maze.core.scheduler.error import looks_like_oom, utc_timestamp
 from maze.core.scheduler.result_summary import to_json_safe
 from maze.core.resource_policy import (
@@ -90,7 +91,7 @@ def diagnose_failure(error: Dict[str, Any], task: Any) -> Dict[str, Any]:
         diagnosis.update({
             "category": "invocation",
             "reason": reason,
-            "recoverable": correction_count < 1,
+            "recoverable": bool(error.get("retryable")) and correction_count < 1,
             "details": {
                 "correction_count": correction_count,
                 "max_corrections": 1,
@@ -211,6 +212,16 @@ def record_retry_decision(
     return trace_snapshot(task)
 
 
+def record_invocations(task: Any, events: list[dict] | None) -> None:
+    if not events:
+        return
+    trace = fault_tolerance_trace(task)
+    trace.setdefault("invocations", []).extend(events)
+    spent = sum(bool(event.get("retried")) for event in events)
+    task.invocation_retries += spent
+    task.invocation_correction_count += spent
+
+
 def record_success(task: Any) -> Dict[str, Any]:
     trace = fault_tolerance_trace(task)
     _close_open_attempt(trace, {
@@ -218,7 +229,8 @@ def record_success(task: Any) -> Dict[str, Any]:
         "attempt": getattr(task, "attempt", None),
         "timestamp": utc_timestamp(),
     })
-    trace["status"] = "recovered" if trace.get("attempts") else "succeeded"
+    corrected = any(event["status"] == "recovered" for event in trace.get("invocations", ()))
+    trace["status"] = "recovered" if trace.get("attempts") or corrected else "succeeded"
     return trace_snapshot(task)
 
 
@@ -293,15 +305,17 @@ def _apply_invocation_correction(task: Any, error: Dict[str, Any], diagnosis: Di
         "message": error.get("message"),
         "details": details,
     }
-    _set_task_input(task, "invocation_repair", correction_payload, data_type="dict")
-
     changes = {"invocation_repair": {"to": correction_payload}}
     if reason == "max_tokens_insufficient":
         current = _int_resource(details.get("max_tokens"), 512)
-        updated = max(current + 256, current * 2)
-        if _has_task_input(task, "max_tokens_override"):
-            _set_task_input(task, "max_tokens_override", updated, data_type="int")
-            changes["max_tokens_override"] = {"from": current, "to": updated}
+        updated = next_token_budget(
+            current, details.get("max_tokens_limit"), details.get("available_tokens")
+        )
+        if updated <= current or not _has_task_input(task, "max_tokens_override"):
+            return {"type": "invocation_correction", "applied": False, "reason": "token_limit"}
+        _set_task_input(task, "max_tokens_override", updated, data_type="int")
+        changes["max_tokens_override"] = {"from": current, "to": updated}
+    _set_task_input(task, "invocation_repair", correction_payload, data_type="dict")
 
     setattr(task, "invocation_correction_count", correction_count + 1)
     return {

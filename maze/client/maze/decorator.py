@@ -11,7 +11,7 @@ import textwrap
 from functools import wraps
 from typing import Dict, List, Any, Callable, Optional, get_type_hints
 from dataclasses import dataclass
-from maze.utils.resource_infer import infer_gpu_resources_from_function
+from maze.core.workflow.resources import automatic_fields, bind_task_resources
 
 
 @dataclass
@@ -26,6 +26,7 @@ class TaskMetadata:
     resources: Dict[str, Any]
     task_kind: str
     data_types: Dict[str, str]  # Parameter data types
+    auto_resources: tuple[str, ...] = ()
     max_retries: int | None = None
     retry_backoff_seconds: float = 0
     retry_on: List[str] | None = None
@@ -36,7 +37,7 @@ class TaskOutputInferenceError(ValueError):
     """Raised when Maze cannot infer output keys from a task return dict."""
 
 
-def _normalize_resources(resources: Dict[str, Any] = None, func: Callable | None = None) -> Dict[str, Any]:
+def _normalize_resources(resources: Dict[str, Any] = None) -> Dict[str, Any]:
     """
     Normalize and validate resource configuration
     
@@ -57,12 +58,9 @@ def _normalize_resources(resources: Dict[str, Any] = None, func: Callable | None
         "io_num": 0,
     }
     normalized = default_resources.copy()
-    explicit_gpu_mem = False
 
     if resources is None:
         resources = {}
-    else:
-        explicit_gpu_mem = "gpu_mem" in resources
 
     if "cpu_num" in resources:
         normalized["cpu_num"] = resources["cpu_num"]
@@ -81,10 +79,6 @@ def _normalize_resources(resources: Dict[str, Any] = None, func: Callable | None
     ):
         if key in resources and resources[key] not in (None, ""):
             normalized[key] = copy.deepcopy(resources[key])
-
-    if func is not None and not explicit_gpu_mem:
-        inferred_gpu = infer_gpu_resources_from_function(func)
-        normalized["gpu_mem"] = max(normalized["gpu_mem"], inferred_gpu.get("gpu_mem", 0))
 
     if normalized["cpu_num"] < 1:
         normalized["cpu_num"] = 1
@@ -327,10 +321,10 @@ def task(
         code_ser = base64.b64encode(cloudpickle.dumps(task_callable)).decode('utf-8')
 
         # Normalize and validate resource configuration
-        resources_config = _normalize_resources(resources, func)
-        task_kind_config = (task_kind or ("gpu" if resources_config.get("gpu_mem", 0) > 0 else "cpu")).strip().lower()
-        if task_kind_config not in {"cpu", "gpu", "io"}:
-            raise ValueError("task_kind must be one of: cpu, gpu, io")
+        auto = automatic_fields(task_kind, resources)
+        task_kind_config, resources_config, _ = bind_task_resources(
+            code_str, {}, task_kind, _normalize_resources(resources), auto,
+        )
         types_config = _infer_data_types(func, inputs, outputs, data_types=data_types)
 
         # Create metadata
@@ -342,6 +336,7 @@ def task(
             inputs=inputs,
             outputs=outputs,
             resources=resources_config,
+            auto_resources=auto,
             task_kind=task_kind_config,
             data_types=types_config,
             max_retries=max_retries,

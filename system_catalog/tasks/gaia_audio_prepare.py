@@ -19,9 +19,8 @@ def gaia_prepare_audio(
 ) -> dict[str, object]:
     result = gaia_speech.task1_audio_process(dag_id, question, supplementary_path)
     return {
-        "dag_id": result["dag_id"],
+        "dag_id": dag_id,
         "question": question,
         "audio_base64": result["audio_base64"],
         "file_name": result["file_name"],
-        "audio_feature": result["audio_feature"],
     }

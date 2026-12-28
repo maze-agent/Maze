@@ -4,6 +4,49 @@ Maze applies one memory policy to static tasks, dynamic tasks and model deployme
 It keeps the submitted resource declaration, effective request and measured usage
 separate. A declaration acts as a minimum; a matching observation can raise it.
 
+## Automatic estimates
+
+A task can use ordinary parameters for the model and its precision.
+
+```python
+from maze import task
+
+@task
+def generate(model_path, prompt, precision="float16"):
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    tokenizer = AutoTokenizer.from_pretrained(model_path)
+    model = AutoModelForCausalLM.from_pretrained(
+        model_path, dtype=precision
+    ).to("cuda").eval()
+    inputs = tokenizer(prompt, return_tensors="pt").to("cuda")
+    with torch.inference_mode():
+        tokens = model.generate(**inputs, max_new_tokens=32)
+    return {"answer": tokenizer.decode(tokens[0, inputs.input_ids.shape[1]:], skip_special_tokens=True)}
+```
+
+MaRegister analyzes the function source once and binds the arguments separately for each invocation.
+It follows simple aliases, device selection, dtype and direct 4-bit or 8-bit loading flags.
+Run inputs are bound before HACS prepares the graph. For a model selected by a predecessor,
+return its path as a small scalar field in the normal task result. Core reads that field
+from the inline result summary when the child becomes ready. Large artifact references
+and opaque objects cannot supply resource metadata through this path.
+
+Core estimates direct model weights from standard Safetensors headers, the shard index or
+the model configuration within the configured model directory. The metadata cache is
+invalidated on checkpoint file changes. If no local metadata is available, Maze uses
+the size in a recognized model name. Direct estimates add 10% headroom. Actual peak
+memory varies with activations and the KV cache. Inspect the MaRegister section of
+the task's Resources tab for the estimate source, precision, observed peak and final request.
+
+Simple file and network calls can enter the I/O queue. HTTP model callers with
+`model` and `base_url` retain the CPU queue by default. HACS counts recognized
+generation independently of the caller's resource kind. Use explicit declarations
+for opaque wrappers, multi-model tasks or runtime control flow that static analysis
+cannot resolve. A GPU task with no positive estimate or matching history needs
+an explicit `gpu_mem` value. An explicit `gpu_mem=0` opts out of automatic GPU allocation.
+
 ## Task resources
 
 ```python

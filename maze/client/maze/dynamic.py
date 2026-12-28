@@ -34,6 +34,8 @@ def task_spec_payload_from_func(
         "inputs": _metadata_param_payload(metadata.inputs, metadata.data_types),
         "outputs": _metadata_param_payload(metadata.outputs, metadata.data_types),
         "resources": metadata.resources,
+        "task_kind": metadata.task_kind,
+        "auto_resources": list(metadata.auto_resources),
         "max_retries": metadata.max_retries,
         "retry_backoff_seconds": metadata.retry_backoff_seconds,
         "retry_on": metadata.retry_on,

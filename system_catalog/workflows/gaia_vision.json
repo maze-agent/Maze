@@ -67,10 +67,6 @@
             {
               "name": "mime_type",
               "dataType": "any"
-            },
-            {
-              "name": "image_feature",
-              "dataType": "any"
             }
           ],
           "resources": {

@@ -331,7 +331,18 @@ export interface ClusterResourcesResponse {
   };
 }
 
+export interface ResourceDecision {
+  sources?: string[];
+  model?: string;
+  context?: { dtype?: string };
+  estimated_gpu_mem_mib?: number;
+  observed_peak_mib?: number;
+  effective?: { gpu_mem?: number };
+  is_inference?: boolean;
+}
+
 export interface ClusterScheduleDecision {
+  resource_decision?: ResourceDecision;
   selected?: boolean;
   reason?: string | null;
   requested_resources?: Resources & Record<string, any>;
@@ -377,7 +388,21 @@ export interface ClusterHacsBreakdown {
   score?: number;
 }
 
+export interface InvocationRecoveryEvent {
+  attempt: number;
+  call: number;
+  reason: string;
+  action: 'clean_json' | 'increase_tokens' | 'regenerate' | 'retry_http' | 'none';
+  status: 'recovered' | 'failed' | 'skipped';
+  old_max_tokens?: number;
+  new_max_tokens?: number;
+  backoff_seconds?: number;
+  elapsed_ms?: number;
+  final_reason?: string;
+}
+
 export interface FaultToleranceTrace {
+  invocations?: InvocationRecoveryEvent[];
   enabled?: boolean;
   status?: string;
   attempts?: Array<{
@@ -626,6 +651,7 @@ export interface TaskResourceMetrics extends ProcessResourceMetrics {
 }
 
 export interface UnifiedRunTaskSnapshot {
+  resource_decision?: ResourceDecision;
   task_id: string;
   node_id?: string;
   task_name?: string;

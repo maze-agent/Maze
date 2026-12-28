@@ -41,6 +41,7 @@ from maze.core.scheduler.llm_instance import (
     stop_llm_owner_processes_on_cluster,
 )
 from maze.core.scheduler.result_summary import summarize_task_result
+from maze.core.invocation import retried_invocation
 from maze.core.scheduler.error import exception_to_error_envelope
 from maze.core.scheduler.strategy import DEFAULT_PREDICTED_DURATION_SECONDS, normalize_scheduling_algorithm
 from maze.core.scheduler.runtime_estimator import RuntimeEstimator, RuntimePrediction
@@ -52,7 +53,7 @@ from maze.core.resource_policy import (
     context_for_task,
     recommend_resources,
 )
-from maze.core.local_models import enrich_model_anchor
+from maze.core.local_models import direct_model_estimate, enrich_model_anchor
 from maze.core.workflow.resources import ResourceSpecError, normalize_task_semantics, require_schedulable_resources
 from maze.utils.utils import get_available_ports
 
@@ -1150,6 +1151,11 @@ class MaPath:
             "n_desc": node_info.get("n_desc", 0),
             "n_anc": node_info.get("n_anc", 0),
             "is_value_task": node_info.get("is_value_task", False),
+            "inference_depth": node_info.get("inference_depth", 0),
+            "inference_width": workflow.graph.graph.get("inference_widths", {}).get(
+                node_info.get("inference_depth"), 0
+            ),
+            "remaining_inference_depth": workflow.graph.graph.get("remaining_inference_depth"),
             "total_value_tasks": workflow.graph.graph.get("total_value_tasks", 0),
             "remaining_value_tasks": workflow.graph.graph.get("remaining_value_tasks", 0),
         }
@@ -1160,7 +1166,7 @@ class MaPath:
 
         return 0
 
-    def _prepare_task_resources(self, data: Dict[str, Any]) -> None:
+    def _prepare_task_resources(self, data: Dict[str, Any], task: CodeTask | None = None) -> None:
         declared = dict(data.get("declared_resources") or data.get("resources") or {})
         data["model_anchor"] = enrich_model_anchor(data.get("model_anchor"))
         data["task_kind"], data["resources"] = normalize_task_semantics(
@@ -1168,22 +1174,45 @@ class MaPath:
             resources=data.get("resources"),
             model_anchor=data.get("model_anchor"),
         )
+        direct = None
+        signals = task.resource_signals if task is not None else {}
+        if not data["model_anchor"] and signals.get("model") and data["task_kind"] == "gpu":
+            name = signals["model"]
+            direct = direct_model_estimate(name, signals["dtype"]) or {
+                "checkpoint_fingerprint": name,
+                "dtype": signals["dtype"],
+                "gpu_mem": signals["gpu_mem"],
+                "source": "model_name",
+            }
+            if "gpu_mem" not in task.auto_resources:
+                direct.pop("gpu_mem", None)
         context = context_for_task(
+            direct_model=direct,
             code_str=data.get("code_str"),
             code_ser=data.get("code_ser"),
             task_input=data.get("task_input"),
             model_anchor=data.get("model_anchor"),
         )
+        history = self.resource_history.lookup(context)
         decision = recommend_resources(
             context,
             declared,
-            self.resource_history.lookup(context),
+            history,
             model_anchor=data.get("model_anchor"),
+            direct_model=direct,
         )
         data["declared_resources"] = dict(decision.declared)
         data["resources"] = decision.effective
         data["resource_context"] = context.to_dict()
-        data["resource_decision"] = decision.to_dict()
+        report = data["resource_decision"] = decision.to_dict()
+        if task is not None:
+            report["is_inference"] = task.is_inference()
+        if direct:
+            report["model"] = Path(signals["model"]).name
+            if direct.get("gpu_mem"):
+                report["estimated_gpu_mem_mib"] = direct["gpu_mem"]
+        if history.get("success_peak_bytes"):
+            report["observed_peak_mib"] = math.ceil(history["success_peak_bytes"] / (1024 * 1024))
         if data["model_anchor"]:
             data["model_anchor"]["gpu_mem"] = decision.effective["gpu_mem"]
         if data["model_anchor"] and data["resources"].get("gpu_mem_limit"):
@@ -1204,9 +1233,20 @@ class MaPath:
         submit_id: str,
         file_context: Dict[str, Any] | None = None,
     ):
+        task.bind_resources(workflow.tasks)
+        node = workflow.graph.nodes[task.task_id]
+        previous = node.get("task_kind")
+        if previous is not None and previous != task.task_kind:
+            change = int(task.task_kind == "gpu") - int(previous == "gpu")
+            for counter in ("total_gpu_tasks", "remaining_gpu_tasks"):
+                workflow.graph.graph[counter] += change
+            static_run = getattr(self, "static_runs", {}).get(submit_id)
+            if static_run is not None:
+                static_run.task_nodes[task.task_id]["task_kind"] = task.task_kind
+        node["task_kind"] = node["task_type"] = task.task_kind
         data = task.to_json()
         data["workflow_id"] = submit_id
-        self._prepare_task_resources(data)
+        self._prepare_task_resources(data, task)
         task.resource_context = data["resource_context"]
 
         if file_context and file_context.get("enabled"):
@@ -1228,6 +1268,9 @@ class MaPath:
             }
 
         data["scheduling_context"] = self._static_scheduling_context(workflow, task.task_id, submit_id)
+        run = getattr(self, "static_runs", {}).get(submit_id)
+        if run is not None:
+            data["scheduling_context"]["workflow_deadline"] = run.deadline_time()
 
         return data
 
@@ -1380,6 +1423,8 @@ class MaPath:
         self._require_scheduler_available()
         submit_workflow = self._workflow_for_submission(workflow_id)
         run_inputs = _bind_workflow_run_inputs(submit_workflow, inputs)
+        for task in submit_workflow.tasks.values():
+            task.bind_resources()
         artifact_store_context = (file_context or {}).get("artifact_store") or {}
         artifact_enabled = bool(
             file_context
@@ -2809,9 +2854,10 @@ class MaPath:
         }
 
     def _dynamic_task_run_payload(self, dynamic_run: DynamicRun, task: CodeTask):
+        task.bind_resources(dynamic_run.tasks)
         data = task.to_json()
         data['workflow_id'] = task.workflow_id
-        self._prepare_task_resources(data)
+        self._prepare_task_resources(data, task)
         task.resource_context = data["resource_context"]
         file_context = dynamic_run.file_context
         if file_context and file_context.get("enabled"):
@@ -2831,6 +2877,10 @@ class MaPath:
                 "parent_file_manifests": parent_file_manifests,
             }
         data["scheduling_context"] = self._dynamic_scheduling_context(dynamic_run, task)
+        if dynamic_run.timeout_seconds is not None:
+            data["scheduling_context"]["workflow_deadline"] = (
+                dynamic_run.created_time + dynamic_run.timeout_seconds
+            )
         return data
 
     def _submit_dynamic_task(self, task: CodeTask):
@@ -3120,7 +3170,15 @@ class MaPath:
         duration_ms = message_data.get("duration_ms")
         if duration_ms is not None:
             try:
-                return max(0.0, float(duration_ms) / 1000.0)
+                duration = float(duration_ms) / 1000.0
+                if duration == 0:
+                    try:
+                        measured = float(message_data["finished_at"]) - float(message_data["started_at"])
+                    except (KeyError, TypeError, ValueError, OverflowError):
+                        return 0.0
+                    if 0 < measured < 0.001:
+                        return measured
+                return max(0.0, duration)
             except (TypeError, ValueError):
                 pass
 
@@ -3134,7 +3192,7 @@ class MaPath:
             return None
 
     def _observe_task_runtime(self, task: CodeTask | None, message_data: Dict[str, Any], *, success: bool) -> None:
-        if task is None:
+        if task is None or retried_invocation(message_data.get("fault_tolerance")):
             return
         duration_seconds = self._duration_seconds_from_message(task, message_data)
         if duration_seconds is None:
@@ -3726,6 +3784,8 @@ class MaPath:
             )
             message_data["resource_observation"] = observation
             dynamic_run.set_task_file_manifest(task_id, file_manifest)
+            if task is not None:
+                task.result_summary = message_data.get("result")
             ready_tasks = dynamic_run.mark_finished(
                 task_id,
                 message_data.get("fault_tolerance"),
@@ -3934,6 +3994,8 @@ class MaPath:
         self._commit_task_attempt_event_transaction(attempt_transaction)
 
         task = self.submit_workflows[submit_id].tasks.get(task_id)
+        if success and task is not None:
+            task.result_summary = message_data.get("result")
         self._observe_task_runtime(task, message_data, success=success)
         que: Queue[Any] = self.async_que[submit_id]
         if not success:

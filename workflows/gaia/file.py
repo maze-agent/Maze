@@ -3,18 +3,14 @@
 from __future__ import annotations
 
 from io import BytesIO
-import time
 
 from maze import MaClient, task, workflow
 
 from workflows.gaia._common import (
-    empty_time_record,
     gaia_deepseek_prompt,
     gaia_fusion_prompt,
     gaia_question_prompt,
     read_input_file,
-    text_feature_for_answer,
-    text_features,
 )
 
 
@@ -50,17 +46,10 @@ def _process_document_file(supplementary_path: str) -> dict[str, object]:
                 f"PDF contains no extractable text: {file_info['file_name']}"
             )
 
-    return {
-        "file_name": file_info["file_name"],
-        "file_extension": extension,
-        "content_sha256": file_info["content_sha256"],
-        "size_bytes": file_info["size_bytes"],
-        "processed_content": processed_content,
-    }
+    return {"processed_content": processed_content}
 
 
 @task(
-    resources={"cpu": 1},
     max_retries=1,
     retry_on=["node_lost", "resource_unavailable", "artifact_error"],
 )
@@ -69,44 +58,14 @@ def task1_file_process(
     question: str,
     supplementary_path: str,
 ) -> dict[str, object]:
-    start_time = time.time()
     if not question:
         raise ValueError(f"task {dag_id} missing Question")
     file_info = _process_document_file(supplementary_path)
-    processed_content = str(file_info["processed_content"])
-    prompt = gaia_question_prompt(
-        question,
-        "Extracted text from file",
-        processed_content,
-    )
-    features = text_features(prompt)
-    return {
-        "processed_content": processed_content,
-        "file_name": file_info["file_name"],
-        "content_sha256": file_info["content_sha256"],
-        "dag_id": dag_id,
-        "succ_task_feat": {
-            "task2_llm_process_qwen": {
-                "text_length": features["text_length"],
-                "token_count": features["token_count"],
-                "reason": 1,
-            },
-            "task3_llm_process_deepseek": {
-                "text_length": features["text_length"],
-                "token_count": features["token_count"],
-                "reason": 0,
-            },
-        },
-        "curr_task_feat": None,
-        "start_time": start_time,
-        "end_time": time.time(),
-        "time_record": empty_time_record(),
-    }
+    return {"processed_content": file_info["processed_content"]}
 
 
-@task(resources={"cpu": 1}, max_retries=0)
+@task(max_retries=0)
 def task2_llm_process_qwen(
-    dag_id: str,
     processed_content: str,
     question: str,
     base_url: str,
@@ -117,7 +76,6 @@ def task2_llm_process_qwen(
 ) -> dict[str, object]:
     from workflows._inference import chat
 
-    start_time = time.time()
     prompt = gaia_question_prompt(
         question,
         "Extracted text from file",
@@ -131,32 +89,11 @@ def task2_llm_process_qwen(
         max_tokens=max_tokens,
         temperature=temperature,
     )
-    text1_feature = text_feature_for_answer("text1", qwen_answer)
-    next_prompt = gaia_fusion_prompt(question, qwen_answer, "")
-    next_features = text_features(next_prompt)
-    return {
-        "qwen_answer": qwen_answer,
-        "text1_feature": text1_feature,
-        "dag_id": dag_id,
-        "curr_task_feat": text_features(prompt, reason=0),
-        "succ_task_feat": {
-            "task4_llm_fuse_answer": {
-                "prompt_length": len(next_prompt),
-                "prompt_token_count": next_features["token_count"],
-                "text1_length": text1_feature["text1_length"],
-                "text1_token_count": text1_feature["text1_token_count"],
-                "reason": 0,
-            }
-        },
-        "start_time": start_time,
-        "end_time": time.time(),
-        "time_record": empty_time_record(),
-    }
+    return {"qwen_answer": qwen_answer}
 
 
-@task(resources={"cpu": 1}, max_retries=0)
+@task(max_retries=0)
 def task3_llm_process_deepseek(
-    dag_id: str,
     processed_content: str,
     question: str,
     base_url: str,
@@ -167,7 +104,6 @@ def task3_llm_process_deepseek(
 ) -> dict[str, object]:
     from workflows._inference import chat
 
-    start_time = time.time()
     prompt = gaia_deepseek_prompt(
         question,
         "Extracted text from file",
@@ -181,37 +117,14 @@ def task3_llm_process_deepseek(
         max_tokens=max_tokens,
         temperature=temperature,
     )
-    text2_feature = text_feature_for_answer("text2", deepseek_answer)
-    next_prompt = gaia_fusion_prompt(question, "", deepseek_answer)
-    next_features = text_features(next_prompt)
-    return {
-        "deepseek_answer": deepseek_answer,
-        "text2_feature": text2_feature,
-        "dag_id": dag_id,
-        "curr_task_feat": text_features(prompt, reason=1),
-        "succ_task_feat": {
-            "task4_llm_fuse_answer": {
-                "prompt_length": len(next_prompt),
-                "prompt_token_count": next_features["token_count"],
-                "text2_length": text2_feature["text2_length"],
-                "text2_token_count": text2_feature["text2_token_count"],
-                "reason": 0,
-            }
-        },
-        "start_time": start_time,
-        "end_time": time.time(),
-        "time_record": empty_time_record(),
-    }
+    return {"deepseek_answer": deepseek_answer}
 
 
-@task(resources={"cpu": 1}, max_retries=0)
+@task(max_retries=0)
 def task4_llm_fuse_answer(
     qwen_answer: str,
     deepseek_answer: str,
-    dag_id: str,
     question: str,
-    text1_feature: dict[str, object],
-    text2_feature: dict[str, object],
     base_url: str,
     model: str,
     api_key: str,
@@ -220,7 +133,6 @@ def task4_llm_fuse_answer(
 ) -> dict[str, object]:
     from workflows._inference import chat
 
-    start_time = time.time()
     prompt = gaia_fusion_prompt(question, qwen_answer, deepseek_answer)
     final_answer = chat(
         [{"role": "user", "content": prompt}],
@@ -230,23 +142,7 @@ def task4_llm_fuse_answer(
         max_tokens=max_tokens,
         temperature=temperature,
     )
-    merged_features = text_features(prompt)
-    return {
-        "dag_id": dag_id,
-        "final_answer": final_answer,
-        "curr_task_feat": {
-            "prompt_length": merged_features["text_length"],
-            "prompt_token_count": merged_features["token_count"],
-            "text1_length": text1_feature["text1_length"],
-            "text1_token_count": text1_feature["text1_token_count"],
-            "text2_length": text2_feature["text2_length"],
-            "text2_token_count": text2_feature["text2_token_count"],
-            "reason": 0,
-        },
-        "start_time": start_time,
-        "end_time": time.time(),
-        "time_record": empty_time_record(),
-    }
+    return {"final_answer": final_answer}
 
 
 @workflow
@@ -269,7 +165,6 @@ def gaia_file(
         supplementary_path=supplementary_path,
     )
     qwen = task2_llm_process_qwen(
-        dag_id=prepared.dag_id,
         processed_content=prepared.processed_content,
         question=question,
         base_url=qwen_base_url,
@@ -279,7 +174,6 @@ def gaia_file(
         max_tokens=max_tokens,
     )
     deepseek = task3_llm_process_deepseek(
-        dag_id=prepared.dag_id,
         processed_content=prepared.processed_content,
         question=question,
         base_url=deepseek_base_url,
@@ -291,10 +185,7 @@ def gaia_file(
     fused = task4_llm_fuse_answer(
         qwen_answer=qwen.qwen_answer,
         deepseek_answer=deepseek.deepseek_answer,
-        dag_id=qwen.dag_id,
         question=question,
-        text1_feature=qwen.text1_feature,
-        text2_feature=deepseek.text2_feature,
         base_url=qwen_base_url,
         model=qwen_model,
         api_key=qwen_api_key,

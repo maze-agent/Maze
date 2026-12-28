@@ -6,7 +6,7 @@ from typing import Any, Dict, List
 
 from maze.core.scheduler.result_summary import to_json_safe
 from maze.metrics.usage import resource_usage
-from maze.core.workflow.resources import DEFAULT_RESOURCES, normalize_task_semantics
+from maze.core.workflow.resources import DEFAULT_RESOURCES, automatic_fields, normalize_task_semantics
 from maze.core.workflow.task import CodeTask
 
 
@@ -34,6 +34,7 @@ class DynamicTaskSpec:
         timeout_seconds: float | None = None,
         model_anchor: Dict[str, Any] | None = None,
         task_kind: str | None = None,
+        auto_resources: list[str] | None = None,
     ):
         if code_ser is None and code_str is None:
             raise ValueError("Dynamic task spec requires code_str or code_ser")
@@ -45,6 +46,7 @@ class DynamicTaskSpec:
         self.inputs = _normalize_params(inputs)
         self.outputs = _normalize_params(outputs)
         self.model_anchor = dict(model_anchor or {}) or None
+        self.auto_resources = automatic_fields(task_kind, resources, auto_resources)
         self.task_kind, self.resources = normalize_task_semantics(
             task_kind=task_kind,
             resources=merge_dynamic_resources(DEFAULT_DYNAMIC_RESOURCES, resources),
@@ -68,6 +70,7 @@ class DynamicTaskSpec:
             "outputs": self.outputs,
             "resources": self.resources,
             "task_kind": self.task_kind,
+            "auto_resources": list(self.auto_resources),
             "code_hash": self.code_hash,
             "code_preview": self.code_preview,
             "has_code_str": self.code_str is not None,
@@ -234,15 +237,10 @@ class DynamicRun:
         effective_model_anchor = (
             dict(model_anchor) if model_anchor is not None else spec.model_anchor
         )
-        task_kind, task_resources = normalize_task_semantics(
-            task_kind=(
-                None
-                if model_anchor is not None and effective_model_anchor.get("local_model")
-                else spec.task_kind
-            ),
-            resources=task_resources,
-            model_anchor=effective_model_anchor,
-        )
+        auto = tuple(field for field in spec.auto_resources if field not in (resources or {}))
+        task_kind = spec.task_kind
+        if (model_anchor or {}).get("local_model") or ("task_kind" in auto and resources):
+            task_kind = None
         task.save_task(
             task_input=task_input,
             task_output=task_output,
@@ -250,6 +248,7 @@ class DynamicRun:
             code_ser=spec.code_ser,
             resources=task_resources,
             task_kind=task_kind,
+            auto_resources=auto,
             max_retries=spec.max_retries,
             retry_backoff_seconds=spec.retry_backoff_seconds,
             retry_on=spec.retry_on,
@@ -634,6 +633,7 @@ def dynamic_task_spec_from_payload(payload: Dict[str, Any]) -> DynamicTaskSpec:
         timeout_seconds=payload.get("timeout_seconds"),
         model_anchor=payload.get("model_anchor") or payload.get("modelAnchor"),
         task_kind=payload.get("task_kind"),
+        auto_resources=payload.get("auto_resources"),
     )
 
 

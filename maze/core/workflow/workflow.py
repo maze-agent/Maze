@@ -1,4 +1,4 @@
-import ast
+from collections import Counter
 from networkx.classes.digraph import DiGraph
 from typing import Any,List
 from maze.core.workflow.task import CodeTask
@@ -6,53 +6,15 @@ from typing import Dict
 import networkx as nx
 import time
 
+from maze.utils.resource_infer import infer_task_signals
+
 from maze.core.scheduler.strategy import DEFAULT_PREDICTED_DURATION_SECONDS
 
 HACS_TASK_TYPE_AVG_TIMES = dict(DEFAULT_PREDICTED_DURATION_SECONDS)
 
 
 def _uses_local_generation(code: str) -> bool:
-    """Recognize a loaded model generating tokens without a serving endpoint."""
-    try:
-        tree = ast.parse(code)
-    except (SyntaxError, ValueError):
-        return False
-
-    def model_load(node):
-        while isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-            fn = node.func
-            if fn.attr == "from_pretrained":
-                cls = getattr(fn.value, "id", None) or getattr(fn.value, "attr", "")
-                return cls.startswith("AutoModel") or cls.endswith(
-                    ("ForCausalLM", "ForConditionalGeneration", "ForSeq2SeqLM")
-                )
-            if fn.attr not in {"to", "cuda", "half", "bfloat16", "eval"}:
-                break
-            node = fn.value
-        return False
-
-    names = set()
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.Assign, ast.AnnAssign)) and model_load(node.value):
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            names.update(t.id for t in targets if isinstance(t, ast.Name))
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "generate":
-            owner = node.func.value
-            if model_load(owner) or (isinstance(owner, ast.Name) and owner.id in names):
-                return True
-    return False
-
-
-def _is_inference_task(task: CodeTask) -> bool:
-    anchor = task.model_anchor or {}
-    if anchor.get("local_model") or anchor.get("model"):
-        return True
-    # HTTP inference callers use a CPU lease while the service owns the GPU.
-    params = (task.task_input or {}).get("input_params") or {}
-    if {"model", "base_url"} <= {param.get("key") for param in params.values()}:
-        return True
-    return task.task_kind == "gpu" and _uses_local_generation(task.code_str or "")
+    return infer_task_signals(code)["generation"]
 
 
 class Workflow:
@@ -115,7 +77,7 @@ class Workflow:
         total_value_tasks = 0
         for node in self.graph.nodes:
             task_type = self._get_task_type(node)
-            is_value_task = _is_inference_task(self.tasks[node])
+            is_value_task = self.tasks[node].is_inference()
             self.graph.nodes[node]["is_value_task"] = is_value_task
             self.graph.nodes[node]["task_type"] = task_type
             self.graph.nodes[node]["task_kind"] = task_type
@@ -142,14 +104,28 @@ class Workflow:
                     max(self.graph.nodes[pred].get("n_anc", 0) for pred in predecessors) + 1
                 )
 
+        # Inference depth counts calls on a single path, including this node.
+        # Every unfinished inference has an unfinished suffix at every lower
+        # depth, so the occupied levels are always contiguous from 1.
+        self._pending_by_depth = Counter()
         for node in reversed(topo_order):
             successors = list(self.graph.successors(node))
+            info = self.graph.nodes[node]
+            depth = int(info["is_value_task"]) + max(
+                (self.graph.nodes[child]["inference_depth"] for child in successors),
+                default=0,
+            )
+            info["inference_depth"] = depth
+            if info["is_value_task"]:
+                self._pending_by_depth[depth] += 1
             if not successors:
                 self.graph.nodes[node]["n_desc"] = 0
             else:
                 self.graph.nodes[node]["n_desc"] = (
                     max(self.graph.nodes[succ].get("n_desc", 0) for succ in successors) + 1
                 )
+        self.graph.graph["inference_widths"] = dict(self._pending_by_depth)
+        self.graph.graph["remaining_inference_depth"] = len(self._pending_by_depth)
 
     def finish_task(self, task_id: str, strategy: str) -> List[CodeTask]:
         """
@@ -171,6 +147,11 @@ class Workflow:
             if remaining_gpu_tasks > 0:
                 self.graph.graph["remaining_gpu_tasks"] = remaining_gpu_tasks - 1
         if strategy == "HACS" and self.graph.nodes[task_id].get("is_value_task"):
+            depth = self.graph.nodes[task_id]["inference_depth"]
+            self._pending_by_depth[depth] -= 1
+            if self._pending_by_depth[depth] == 0:
+                del self._pending_by_depth[depth]
+                self.graph.graph["remaining_inference_depth"] = len(self._pending_by_depth)
             remaining_value_tasks = self.graph.graph.get("remaining_value_tasks", 0)
             if remaining_value_tasks > 0:
                 self.graph.graph["remaining_value_tasks"] = remaining_value_tasks - 1

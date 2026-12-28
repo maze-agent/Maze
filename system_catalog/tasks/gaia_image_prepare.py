@@ -19,9 +19,8 @@ def gaia_prepare_image(
 ) -> dict[str, object]:
     result = gaia_vision.task1_image_process(dag_id, question, supplementary_path)
     return {
-        "dag_id": result["dag_id"],
+        "dag_id": dag_id,
         "question": question,
         "image_base64": result["image_base64"],
         "mime_type": result["mime_type"],
-        "image_feature": result["image_feature"],
     }

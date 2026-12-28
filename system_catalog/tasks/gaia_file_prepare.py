@@ -19,10 +19,8 @@ def gaia_prepare_document(
 ) -> dict[str, object]:
     result = gaia_file.task1_file_process(dag_id, question, supplementary_path)
     return {
-        "dag_id": result["dag_id"],
+        "dag_id": dag_id,
         "question": question,
         "context_label": "Extracted text from file",
         "context": result["processed_content"],
-        "file_name": result["file_name"],
-        "content_sha256": result["content_sha256"],
     }

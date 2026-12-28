@@ -25,6 +25,7 @@ HACS_BETA_ENV = "MAZE_HACS_BETA"
 HACS_INITIAL_DCT_ENV = "MAZE_HACS_INITIAL_DCT_SECONDS"
 HACS_COMPLETION_EMA_ALPHA_ENV = "MAZE_HACS_DCT_EMA_ALPHA"
 HACS_STARVATION_SECONDS_ENV = "MAZE_HACS_STARVATION_SECONDS"
+HACS_VALUE_MODE_ENV = "MAZE_HACS_VALUE_MODE"
 
 
 class SchedulingAlgorithm(str, Enum):
@@ -159,7 +160,13 @@ class HacsSchedulingStrategy(SchedulingStrategy):
         completion_ema_alpha: float = HACS_COMPLETION_EMA_ALPHA,
         starvation_seconds: float = HACS_STARVATION_SECONDS,
         completed_value_tasks: Callable[[str], int] | None = None,
+        remaining_inference_depth: Callable[[str], int | None] | None = None,
+        value_mode: str = "count",
     ):
+        if value_mode not in {"count", "depth"}:
+            raise ValueError(f"{HACS_VALUE_MODE_ENV} must be count or depth")
+        self.value_mode = value_mode
+        self._remaining_inference_depth = remaining_inference_depth
         self._completed_value_tasks = completed_value_tasks
         self.alpha = _positive_float(alpha, "HACS alpha")
         self.beta = _positive_float(beta, "HACS beta")
@@ -263,13 +270,22 @@ class HacsSchedulingStrategy(SchedulingStrategy):
 
         # HACS ages the entire workflow. Queue age only triggers the FIFO safeguard.
         normalized_wait = workflow_wait_time / (self.alpha * avg_completion)
+        remaining_depth = context.get("remaining_inference_depth")
+        n_val = 0
         if mode == "static":
             # Parallel branches can finish while this task is queued or waiting for a model.
             if self._completed_value_tasks and "total_value_tasks" in context:
                 completed = self._completed_value_tasks(context["workflow_id"])
                 remaining_value_tasks = max(0, context["total_value_tasks"] - completed)
+            if self._remaining_inference_depth and "workflow_id" in context:
+                live = self._remaining_inference_depth(context["workflow_id"])
+                if live is not None:
+                    remaining_depth = live
+            n_val = remaining_value_tasks
+            if self.value_mode == "depth" and remaining_depth is not None:
+                n_val = remaining_depth
             topological_weight = math.log2(2.0 + 2.0 * n_desc)
-            phi = normalized_wait - remaining_value_tasks
+            phi = normalized_wait - n_val
             value_multiplier = _safe_power(self.beta, phi)
             hacs_score = (topological_weight * value_multiplier) / predicted_duration
         else:
@@ -309,6 +325,9 @@ class HacsSchedulingStrategy(SchedulingStrategy):
                 "queue_wait_time": queue_wait_time,
                 "workflow_wait_time": workflow_wait_time,
                 "remaining_value_tasks": remaining_value_tasks,
+                "remaining_inference_depth": remaining_depth,
+                "value_mode": self.value_mode if mode == "static" else None,
+                "n_val": n_val,
                 "avg_completion_seconds": avg_completion,
                 "completion_sample_count": completion_sample_count,
                 "alpha": self.alpha,
@@ -328,11 +347,14 @@ def create_scheduling_strategy(
     strategy: str | SchedulingAlgorithm | None,
     *,
     completed_value_tasks: Callable[[str], int] | None = None,
+    remaining_inference_depth: Callable[[str], int | None] | None = None,
 ) -> SchedulingStrategy:
     algorithm = normalize_scheduling_algorithm(strategy)
     if algorithm is SchedulingAlgorithm.HACS:
         return HacsSchedulingStrategy(
             completed_value_tasks=completed_value_tasks,
+            remaining_inference_depth=remaining_inference_depth,
+            value_mode=os.environ.get(HACS_VALUE_MODE_ENV, "count").strip().lower(),
             alpha=_configured_float(
                 HACS_ALPHA_ENV,
                 HACS_ALPHA,

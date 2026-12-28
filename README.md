@@ -125,14 +125,21 @@ maze start --head \
 
 HACS refreshes ready-task priorities at dispatch time and uses completed workflow durations to maintain its DCT EMA.
 
-Both static and dynamic scores use the age of the workflow. The FIFO starvation safeguard uses only time in the resource queue. Static workflows count remaining inference operations across parallel branches. A model anchor or the HTTP input pair `model` and `base_url` identifies an inference call. An HTTP caller can keep its CPU allocation while the model service owns the GPU.
+Both static and dynamic scores use the age of the workflow. The FIFO starvation safeguard uses only time in the resource queue. A model anchor, direct local generation, or the HTTP input pair `model` and `base_url` identifies an inference call. An HTTP caller can keep its CPU allocation while the model service owns the GPU.
 
-For the duration term, Maze retrieves successful executions with the same task, model and service identity. It compares existing input-size and generation-budget buckets, then takes the median of up to five recent nearest matches. On a miss it falls back to the task-kind EMA and then a default. The bounded in-memory history is seeded from recent static runs when Core starts. Queue diagnostics report `task_history` for a match.
+[MaRegister](docs/resource_adaptation.md) binds model paths, devices and precision per task invocation in static and dynamic workflows. The task Resources tab shows the source of the memory estimate and adjustments from observed usage.
+
+Static HACS uses the remaining inference count by default. Set `MAZE_HACS_VALUE_MODE=depth` on the head to use the maximum number of unfinished inference calls on any one path. Two parallel calls followed by a fusion call have depth 2 until both branches finish, then depth 1. Queue diagnostics expose the raw count, the remaining depth and the effective `n_val` in `hacs_breakdown`. Dynamic workflow scoring is unchanged.
+
+MaLearn predicts task duration using an exponential moving average (EMA) for each resource kind and task fingerprint. The fingerprint covers code or checkpoint identity, operation, backend, dtype and model route. The first successful execution sets the initial estimate. Each subsequent success contributes 20% of the new estimate, with 80% carried over from the previous estimate.
+
+Queue diagnostics report `task_ema` for a known fingerprint. A new fingerprint uses the EMA for its resource kind (`task_kind_ema`). If that kind also has no history, Maze uses its configured default (`task_kind_default`). Core restores estimates from recent static run snapshots in task completion order. Dynamic tasks also contribute while Core is running.
 
 | Environment variable | Default | Constraint |
 | --- | ---: | --- |
 | `MAZE_HACS_ALPHA` | `2` | greater than 0 |
 | `MAZE_HACS_BETA` | `5` | greater than 1 |
+| `MAZE_HACS_VALUE_MODE` | `count` | `count` or `depth` for static workflows |
 | `MAZE_HACS_INITIAL_DCT_SECONDS` | `60` | greater than 0 |
 | `MAZE_HACS_DCT_EMA_ALPHA` | `0.2` | greater than 0 and at most 1 |
 | `MAZE_HACS_STARVATION_SECONDS` | `600` | greater than 0 |
@@ -181,6 +188,10 @@ print(run["result_summary"])
 ```
 
 `@workflow` builds a DAG without executing task functions locally. Visual and external DAG builders can submit the same contract with `MaClient.submit_workflow(spec)`.
+
+### Model invocation recovery
+
+[Model invocation recovery](docs/invocation_recovery.md) validates JSON and tool arguments at the call boundary. Use `maze.inference.chat` to retry an incomplete response within the task's retry budget. The Workbench shows each recovery action in the task details.
 
 ### Dynamic Workflow
 

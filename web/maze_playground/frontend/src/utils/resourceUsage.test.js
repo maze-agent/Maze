@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { formatMeasuredBytes, resolveResourceUsage, resourceUsageRows } from './resourceUsage.ts';
+import { formatMeasuredBytes, resourceEstimateRows, resolveResourceUsage, resourceUsageRows } from './resourceUsage.ts';
 
 test('the usage panel has exactly the nine requested measurements', () => {
   const rows = resourceUsageRows(resolveResourceUsage());
@@ -51,4 +51,21 @@ test('CUDA allocator records remain readable through the single memory peak', ()
   for (const invalid of [null, undefined, NaN, Infinity, -1, '1024']) {
     assert.equal(formatMeasuredBytes(invalid), 'Not recorded');
   }
+});
+
+test('resource estimates show how history changed an initial request without exposing model paths', () => {
+  const resource_decision = {
+    model: '/models/Qwen-3B', context: { identity: 'private', dtype: 'float16' }, is_inference: true,
+    sources: ['safetensors', 'observed_peak'], estimated_gpu_mem_mib: 6475, observed_peak_mib: 6164,
+    effective: { gpu_mem: 7089 },
+  };
+  const expected = {
+    'Task type': 'GPU inference', 'Model / precision': 'Qwen-3B · float16',
+    'Estimate source': 'Safetensors header · historical peak',
+    'Initial VRAM': '6475 MiB', 'Historical peak': '6164 MiB', 'Requested VRAM': '7089 MiB',
+  };
+  for (const fields of [{ resource_decision }, { schedule_decision: { resource_decision } }]) {
+    assert.deepEqual(Object.fromEntries(resourceEstimateRows({ task_kind: 'gpu', ...fields })), expected);
+  }
+  assert.deepEqual(resourceEstimateRows({ task_kind: 'cpu' }), []);
 });

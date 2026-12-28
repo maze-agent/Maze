@@ -6,6 +6,7 @@ import cloudpickle
 import json
 import os
 import sys
+from maze.core.invocation import InvocationError, invocation_scope
 from maze.core.files.lineage import ArtifactError, TASK_RESULT_ENVELOPE, run_task_with_file_context
 from maze.core.scheduler.error import (
     exception_to_error_envelope,
@@ -197,24 +198,18 @@ def _maybe_invocation_error_output(output):
     parse_error = cleaned_output.get("parse_error")
     finish_reason = cleaned_output.get("finish_reason") or cleaned_output.get("stop_reason")
 
-    if parse_error and isinstance(action, dict) and "error" in action:
-        return _invocation_error_result(
-            "json_parse_failed",
-            str(action.get("error") or parse_error),
-            details={
-                "parse_error": parse_error,
-                "raw": cleaned_output.get("raw"),
-            },
-        )
-
     if str(finish_reason or "").lower() == "length":
         return _invocation_error_result(
             "max_tokens_insufficient",
             "LLM response stopped because max_tokens was insufficient.",
-            details={
-                "finish_reason": finish_reason,
-                "max_tokens": cleaned_output.get("max_tokens"),
-            },
+            details={key: cleaned_output.get(key) for key in (
+                "max_tokens", "max_tokens_limit", "available_tokens",
+            )},
+        )
+
+    if parse_error and isinstance(action, dict) and "error" in action:
+        return _invocation_error_result(
+            "json_parse_failed", "Model output did not contain valid JSON."
         )
 
     if isinstance(action, dict) and "error" in action:
@@ -223,11 +218,7 @@ def _maybe_invocation_error_output(output):
         if reason in INVOCATION_ERROR_REASONS:
             return _invocation_error_result(
                 reason,
-                message,
-                details={
-                    "raw": action.get("raw") or cleaned_output.get("raw"),
-                    "action": action,
-                },
+                "Model output did not satisfy the invocation contract.",
             )
 
     return cleaned_output
@@ -264,6 +255,12 @@ def run_code_task(
                 _maybe_invocation_error_output(run_task_with_file_context(lambda data: runner.run(data), task_input_data, file_context))
             )
         raise ValueError("Missing code_str or code_ser")
+    except InvocationError as exc:
+        # The call boundary has already decided whether another request was safe.
+        return task_error_result(
+            make_error_envelope("invocation_error", str(exc), retryable=False, origin="invocation")
+            | {"invocation_reason": exc.reason}
+        )
     except ArtifactError as exc:
         return task_error_result(
             exception_to_error_envelope(
@@ -306,6 +303,7 @@ def execute_code_task_in_worker(
     file_context: dict | None = None,
     model_route: dict | None = None,
     model_resource_observer: dict | None = None,
+    invocation_policy: dict | None = None,
 ):
     _apply_model_route_env(model_route)
     _apply_cuda_visible_devices(cuda_visible_devices)
@@ -319,6 +317,7 @@ def execute_code_task_in_worker(
         ProcessResourceSampler() as resource_sampler,
         RemoteModelObservation(model_resource_observer) as model_observation,
         _metrics_scope() as collector,
+        invocation_scope(invocation_policy) as invocations,
     ):
         output = run_code_task(
             code_str=code_str,
@@ -330,6 +329,8 @@ def execute_code_task_in_worker(
     observed_gpu_metrics = _loaded_torch_cuda_metrics()
     finished_at = time.time()
     envelope = _wrap_with_envelope(output, started_at, finished_at, reported)
+    if invocations.events:
+        envelope["invocations"] = invocations.events
     envelope.setdefault("metrics", {}).update(resource_sampler.metrics)
     if model_observation.metrics:
         envelope["metrics"]["model_instance"] = model_observation.metrics
@@ -369,6 +370,7 @@ def remote_task_runner(
     file_context: dict | None = None,
     model_route: dict | None = None,
     model_resource_observer: dict | None = None,
+    invocation_policy: dict | None = None,
 ):
     return execute_code_task_in_worker(
         code_str=code_str,
@@ -378,6 +380,7 @@ def remote_task_runner(
         file_context=file_context,
         model_route=model_route,
         model_resource_observer=model_resource_observer,
+        invocation_policy=invocation_policy,
     )
 
 
@@ -390,6 +393,7 @@ def remote_gpu_task_runner(
     file_context: dict | None = None,
     model_route: dict | None = None,
     model_resource_observer: dict | None = None,
+    invocation_policy: dict | None = None,
 ):
     return execute_code_task_in_worker(
         code_str=code_str,
@@ -399,6 +403,7 @@ def remote_gpu_task_runner(
         file_context=file_context,
         model_route=model_route,
         model_resource_observer=model_resource_observer,
+        invocation_policy=invocation_policy,
     )
 
 

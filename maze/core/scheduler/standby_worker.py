@@ -88,6 +88,7 @@ class StandbyWorker:
         file_context: dict | None = None,
         model_route: dict | None = None,
         model_resource_observer: dict | None = None,
+        invocation_policy: dict | None = None,
     ):
         return execute_code_task_in_worker(
             code_str=code_str,
@@ -97,6 +98,7 @@ class StandbyWorker:
             file_context=file_context,
             model_route=model_route,
             model_resource_observer=model_resource_observer,
+            invocation_policy=invocation_policy,
         )
 
 class StandbyWorkerPoolManager:

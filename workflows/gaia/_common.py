@@ -1,12 +1,10 @@
-"""Prompt and feature helpers shared by the GAIA reasoning tasks."""
+"""Prompt and input file helpers shared by the GAIA tasks."""
 
 from __future__ import annotations
 
-from hashlib import sha256
 import mimetypes
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
-import re
 
 
 GAIA_FINAL_ANSWER_RULES = (
@@ -78,33 +76,7 @@ def read_input_file(
         "mime_type": mimetypes.guess_type(candidate.name)[0]
         or "application/octet-stream",
         "content": content,
-        "content_sha256": sha256(content).hexdigest(),
-        "size_bytes": len(content),
     }
-
-
-def estimate_tokens(text: str) -> int:
-    cjk_chars = sum(1 for char in text if "\u4e00" <= char <= "\u9fff")
-    non_cjk = re.sub(r"[\u4e00-\u9fff]", " ", text).replace("\n", " ")
-    return cjk_chars + int(len(non_cjk.split()) * 1.3)
-
-
-def text_features(text: str, *, reason: int | None = None) -> dict[str, object]:
-    features: dict[str, object] = {
-        "text_length": len(text),
-        "token_count": estimate_tokens(text),
-    }
-    if reason is not None:
-        features["reason"] = reason
-    return features
-
-
-def empty_time_record() -> dict[str, object]:
-    return {"get_time": 0.0, "put_size_bytes": 0, "get_size_bytes": 0}
-
-
-def gaia_initial_prompt(question: str) -> str:
-    return f"{GAIA_FINAL_ANSWER_RULES}\nQuestion: {question}"
 
 
 def gaia_question_prompt(question: str, extracted_label: str, extracted_text: str) -> str:
@@ -162,10 +134,3 @@ def gaia_fusion_prompt(question: str, qwen_answer: str, deepseek_answer: str) ->
         "Report your thoughts, and finish your answer with the following "
         "template: FINAL ANSWER: [YOUR FINAL ANSWER]."
     )
-
-
-def text_feature_for_answer(prefix: str, answer: str) -> dict[str, object]:
-    return {
-        f"{prefix}_length": len(answer),
-        f"{prefix}_token_count": estimate_tokens(answer),
-    }

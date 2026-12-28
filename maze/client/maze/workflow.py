@@ -5,6 +5,7 @@ import uuid
 from typing import Any, Callable, Dict, List, Optional
 
 from maze.client.maze.decorator import get_task_metadata
+from maze.core.workflow.resources import bind_task_resources
 from maze.client.maze.models import MaTask, TaskOutput
 from maze.client.maze.workflow_authoring import encode_run_inputs
 
@@ -84,6 +85,14 @@ class MaWorkflow:
                 "has_value": False if has_run_input else has_value,
             }
 
+        bound = {
+            key: info["value"] if info["input_schema"] == "from_user" else None
+            for key, info in task_inputs.items()
+            if info["input_schema"] != "from_user" or info["has_value"]
+        }
+        kind, resources, _ = bind_task_resources(
+            metadata.code_str, bound, metadata.task_kind, metadata.resources, metadata.auto_resources,
+        )
         node = {
             "id": task_id,
             "type": "code",
@@ -96,8 +105,9 @@ class MaWorkflow:
                 }
                 for output_name in metadata.outputs
             ],
-            "task_kind": metadata.task_kind,
-            "resources": copy.deepcopy(metadata.resources),
+            "task_kind": kind,
+            "resources": resources,
+            "auto_resources": list(metadata.auto_resources),
             "code_str": metadata.code_str,
             "code_ser": metadata.code_ser,
             "max_retries": metadata.max_retries,

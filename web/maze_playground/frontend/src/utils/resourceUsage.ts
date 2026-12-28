@@ -46,6 +46,33 @@ export function resolveResourceUsage(task?: Pick<UnifiedRunTaskSnapshot, 'resour
   };
 }
 
+const estimateSources: Record<string, string> = {
+  declared: 'declared', safetensors: 'Safetensors header', index: 'weight index',
+  config: 'model config', model_name: 'model name', model_weights: 'model weights',
+  observed_peak: 'historical peak', oom_history: 'OOM history', oom_lower_bound: 'OOM recovery',
+};
+
+export function resourceEstimateRows(task: Pick<UnifiedRunTaskSnapshot, 'task_kind' | 'resource_decision' | 'schedule_decision'>): Array<[string, string]> {
+  const decision = task.resource_decision ?? task.schedule_decision?.resource_decision;
+  if (!decision) return [];
+  const rows: Array<[string, string]> = [];
+  const kind = task.task_kind?.toUpperCase();
+  if (kind) rows.push(['Task type', decision.is_inference ? kind + ' inference' : kind]);
+  const model = decision.model?.split(/[\\/]/).pop();
+  const dtype = decision.context?.dtype;
+  if (model || dtype) rows.push(['Model / precision', [model, dtype].filter(Boolean).join(' · ')]);
+  const sources = decision.sources?.map(key => estimateSources[key]).filter(Boolean);
+  if (sources?.length) rows.push(['Estimate source', sources.join(' · ')]);
+  for (const [label, value] of [
+    ['Initial VRAM', decision.estimated_gpu_mem_mib],
+    ['Historical peak', decision.observed_peak_mib],
+    ['Requested VRAM', decision.effective?.gpu_mem],
+  ] as const) {
+    if (measurement(value)) rows.push([label, formatNumber(value, 'MiB')]);
+  }
+  return rows;
+}
+
 export function resourceUsageRows(usage: ResourceUsage): Array<[string, string]> {
   const busy = measurement(usage.gpu.utilization_peak);
   return [

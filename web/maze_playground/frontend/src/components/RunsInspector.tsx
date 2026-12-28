@@ -31,6 +31,7 @@ import {
 } from '@ant-design/icons';
 import { api } from '@/api/client';
 import RunGraph from '@/components/RunGraph';
+import { resourceEstimateRows } from '@/utils/resourceUsage';
 import { useWorkflowStore } from '@/stores/workflowStore';
 import {
   latestRunForWorkflow,
@@ -258,12 +259,19 @@ function compactText(value: any, maxLength = 180) {
   return `${text.slice(0, maxLength - 1)}...`;
 }
 
+function ResourceEstimate({ task }: { task: UnifiedRunTaskSnapshot }) {
+  const rows = resourceEstimateRows(task);
+  return rows.length ? <Text type="secondary" style={{ fontSize: 12, overflowWrap: 'anywhere' }}>
+    {rows.map(([label, value]) => label + ' ' + value).join(' · ')}
+  </Text> : null;
+}
+
 function formatResources(resources?: any) {
   if (!resources || typeof resources !== 'object') return '';
   const parts = [];
   const cpuNum = resources.cpu_num ?? resources.cpu;
   if (cpuNum !== undefined) parts.push(`CPU ${cpuNum}`);
-  if (resources.gpu_mem !== undefined) parts.push(`VRAM ${resources.gpu_mem}MB`);
+  if (resources.gpu_mem !== undefined) parts.push(`VRAM ${resources.gpu_mem} MiB`);
   if (resources.io_num !== undefined) parts.push(`I/O ${resources.io_num}`);
   return parts.join(' / ');
 }
@@ -1622,6 +1630,7 @@ export default function RunsInspector({
                           Next attempt: {formatTime(node.next_eligible_time)}
                         </Text>
                       )}
+                      <ResourceEstimate task={node} />
                       {node.schedule_decision?.reason && (
                         <Text type="secondary" style={{ fontSize: 12 }}>
                           Schedule: {node.schedule_decision.reason}
@@ -1861,6 +1870,7 @@ export default function RunsInspector({
                           Next attempt: {formatTime(node.next_eligible_time)}
                         </Text>
                       )}
+                      <ResourceEstimate task={node} />
                       {node.schedule_decision?.reason && (
                         <Text type="secondary" style={{ fontSize: 12 }}>
                           Schedule: {node.schedule_decision.reason}

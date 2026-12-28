@@ -2,9 +2,10 @@ import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import ReactFlow, { Background, Controls, Handle, MiniMap, NodeProps, Position } from 'reactflow';
 import 'reactflow/dist/style.css';
 import { Alert, Button, Descriptions, Drawer, Empty, List, Space, Tabs, Tag, Typography } from 'antd';
+import InvocationRecovery from '@/components/InvocationRecovery';
 import { api } from '@/api/client';
 import { acceptedTaskResult, awaitingMoreSteps, projectRunGraph, RuntimeGraphSnapshot, taskReport } from '@/utils/runGraph';
-import { resolveResourceUsage, resourceUsageRows } from '@/utils/resourceUsage';
+import { resourceEstimateRows, resolveResourceUsage, resourceUsageRows } from '@/utils/resourceUsage';
 
 const { Text } = Typography;
 const colors: Record<string, string> = {
@@ -70,6 +71,7 @@ export function RunTaskDetails({ run, events = [], taskId, onBack, refreshVersio
     return () => { disposed = true; };
   }, [run.run_id, taskId, selected?.status, events.length, refreshVersion]);
 
+  const estimates = selected ? resourceEstimateRows(selected) : [];
   const measured = report?.resource_usage;
   const usage = measured?.cpu && measured?.memory && measured?.gpu && measured?.disk
     ? measured : resolveResourceUsage(selected);
@@ -90,10 +92,13 @@ export function RunTaskDetails({ run, events = [], taskId, onBack, refreshVersio
             <Descriptions.Item label="Worker">{selected.selected_node?.node_ip || selected.selected_node?.node_id || 'Not placed'}</Descriptions.Item>
             <Descriptions.Item label="Attempts">{selected.attempt || selected.fault_tolerance?.attempts?.length || '-'}</Descriptions.Item>
           </Descriptions>
+          <InvocationRecovery trace={selected.fault_tolerance} />
           {selected.error && <Alert type="error" message="Task execution failed" description={<pre style={preStyle}>{pretty(selected.error)}</pre>} />}
           <Tabs items={[
             { key: 'result', label: 'Result', children: <pre style={preStyle}>{pretty(result)}</pre> },
             { key: 'resources', label: 'Resources', children: <>
+              {estimates.length > 0 && <Descriptions title="MaRegister" size="small" column={1}
+                items={estimates.map(([label, value]) => ({ key: label, label, children: value }))} />}
               {measured && <Text type="secondary">Execution-reported usage{report.resource_scope === 'command_process_tree' ? ': command and child processes' : ''}</Text>}
               <Descriptions size="small" column={1} items={resourceUsageRows(usage).map(([label, value]) => ({ key: label, label, children: value }))} />
             </> },

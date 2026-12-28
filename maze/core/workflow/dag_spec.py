@@ -10,6 +10,7 @@ import networkx as nx
 from maze.core.workflow.task import CodeTask
 from maze.core.workflow.resources import (
     ResourceSpecError,
+    automatic_fields,
     normalize_resources,
     normalize_task_semantics,
 )
@@ -95,6 +96,7 @@ def build_dag_workflow(workflow_id: str, spec: Dict[str, Any]) -> Workflow:
             code_ser=node.get("code_ser"),
             resources=node["resources"],
             task_kind=node.get("task_kind"),
+            auto_resources=node["auto_resources"],
             file_context=node.get("file_context"),
             model_anchor=node.get("model_anchor"),
             max_retries=node.get("max_retries"),
@@ -187,6 +189,9 @@ def _normalize_node(raw: Any) -> Dict[str, Any]:
         "outputs": outputs,
         "task_kind": task_kind,
         "resources": resources,
+        "auto_resources": list(automatic_fields(
+            node.get("task_kind"), node.get("resources"), node.get("auto_resources"),
+        )),
         "code_str": code_str,
         "code_ser": code_ser,
         "file_context": node.get("file_context"),

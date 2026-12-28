@@ -46,6 +46,7 @@ from maze.core.fault_tolerance import (
     apply_repair_action,
     diagnose_failure,
     record_final_failure,
+    record_invocations,
     record_retry_decision,
     record_success,
     trace_snapshot,
@@ -288,7 +289,8 @@ class Scheduler():
         self.resource_recovery = RecoveryCoordinator()
 
         self.scheduling_strategy = create_scheduling_strategy(
-            strategy, completed_value_tasks=self.workflow_manager.completed_value_tasks
+            strategy, completed_value_tasks=self.workflow_manager.completed_value_tasks,
+            remaining_inference_depth=self.workflow_manager.remaining_inference_depth,
         )
         self.strategy = self.scheduling_strategy.name
         self.task_queues = HeterogeneousTaskQueues(self.scheduling_strategy)
@@ -3048,6 +3050,7 @@ class Scheduler():
                     try:
                         raw_result = ray.get(finished_task_ref)
                         if isinstance(raw_result, dict):
+                            record_invocations(finished_task, raw_result.get("invocations"))
                             finished_task.worker_identity = raw_result.get(
                                 "worker_identity"
                             )

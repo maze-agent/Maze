@@ -16,33 +16,30 @@ def _call(question, *, model="m", tokens=512, parent="upstream", anchor=None):
     )
 
 
-def test_nearby_history_ignores_request_identity_and_uses_robust_runtime():
+def test_ema_ignores_input_sizes_and_failed_executions():
     estimator = RuntimeEstimator()
     assert estimator.predict(_call("new")).prediction_source == "task_kind_default"
-    for duration in (2.0, 500.0, 3.0):
-        estimator.observe_task(_call("private question" * 6), duration)
-    estimator.observe_task(_call("x" * 4096), 40.0)
-    estimator.observe_task(_call("y" * 90, tokens=2048), 50.0)
-    estimator.observe_task(_call("z" * 190), 70.0, success=False)
-    estimator.observe_task(_call("z" * 190), float("nan"))
-    prediction = estimator.predict(_call("x" * 190, parent="new-id"))
-    assert prediction.prediction_source == "task_history"
-    assert prediction.sample_count == 3
-    assert prediction.predicted_duration == 3.0
-    assert estimator.predict(_call("x" * 4000)).predicted_duration == 40.0
+    estimator.observe_task(_call("private question"), 10.0)
+    estimator.observe_task(_call("x" * 4096, tokens=2048), 20.0)
+    estimator.observe_task(_call("failed"), 70.0, success=False)
+    estimator.observe_task(_call("invalid"), float("nan"))
+    prediction = estimator.predict(_call("query", parent="new-id"))
+    assert prediction.prediction_source == "task_ema"
+    assert prediction.sample_count == 2
+    assert prediction.predicted_duration == 12.0
     assert "private question" not in repr(vars(estimator))
 
 
 def test_history_separates_models_backends_and_code():
     estimator = RuntimeEstimator()
     estimator.observe_task(_call("input"), 2)
-    assert estimator.predict(_call("input", model="other")).prediction_source != "task_history"
+    assert estimator.predict(_call("input", model="other")).prediction_source == "task_kind_ema"
     other = _call("input")
     other.code_str = "def other(): pass"
-    assert estimator.predict(other).prediction_source != "task_history"
+    assert estimator.predict(other).prediction_source == "task_kind_ema"
     estimator.observe_task(_call("input", anchor={"local_model": "m", "backend": "vllm"}), 3)
     other = _call("input", anchor={"local_model": "m", "backend": "transformers"})
-    assert estimator.predict(other).prediction_source != "task_history"
+    assert estimator.predict(other).prediction_source == "task_kind_ema"
 
 
 def test_restore_successes_from_saved_static_dispatch():
@@ -54,31 +51,26 @@ def test_restore_successes_from_saved_static_dispatch():
         "schedule_decision": {"resource_context": context.to_dict()},
     }
     estimator = RuntimeEstimator()
-    estimator.restore([{"task_nodes": {"first": task, "bad": dict(task, status="failed"),
-                                      "old": {"status": "succeeded"}}}])
+    estimator.restore([{"task_nodes": {
+        "later": dict(task, finished_time=2, duration_ms=4000),
+        "earlier": dict(task, finished_time=1),
+        "bad": dict(task, status="failed"),
+        "old": {"status": "succeeded"},
+    }}])
     prediction = estimator.predict(_call("new question"))
-    assert prediction.prediction_source == "task_history"
-    assert prediction.predicted_duration == 1.5
-    assert prediction.sample_count == 1
+    assert prediction.prediction_source == "task_ema"
+    assert prediction.predicted_duration == 2.0
+    assert prediction.sample_count == 2
 
 
-def test_retrieval_does_not_mix_distinct_endpoints_or_store_credentials():
+def test_ema_separates_endpoints_without_storing_credentials():
     call = _call("question")
     endpoint = {"key": "base_url", "input_schema": "from_user", "value": "http://example.test/v1/"}
     call.task_input["input_params"]["base_url"] = endpoint
     estimator = RuntimeEstimator()
     estimator.observe_task(call, 10.0)
     endpoint["value"] = "http://example.test/v1"
-    assert estimator.predict(call).prediction_source == "task_history"
+    assert estimator.predict(call).prediction_source == "task_ema"
     endpoint["value"] = "http://other.test/v1"
-    assert estimator.predict(call).prediction_source != "task_history"
-    assert "example.test" not in repr(estimator.history)
-
-
-def test_recent_neighbors_do_not_get_outvoted_by_old_samples():
-    estimator = RuntimeEstimator()
-    for duration in [90] * 80 + [2] * 5:
-        estimator.observe_task(_call("query"), duration)
-    prediction = estimator.predict(_call("hello"))
-    assert prediction.sample_count == 5
-    assert prediction.predicted_duration == 2
+    assert estimator.predict(call).prediction_source == "task_kind_ema"
+    assert "example.test" not in repr(vars(estimator))

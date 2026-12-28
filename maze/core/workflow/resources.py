@@ -4,6 +4,8 @@ import copy
 import math
 from typing import Any, Dict
 
+from maze.utils.resource_infer import infer_task_signals
+
 
 TASK_KINDS = {"cpu", "gpu", "io"}
 
@@ -69,6 +71,41 @@ def normalize_resources(resources: Dict[str, Any] | None) -> Dict[str, Any]:
             )
 
     return normalized
+
+
+def automatic_fields(task_kind, resources, fields=None):
+    """Remember which defaults may be replaced when an invocation binds its inputs."""
+    if fields is not None:
+        if not isinstance(fields, (tuple, list)) or any(f not in ("task_kind", "gpu_mem") for f in fields):
+            raise ResourceSpecError("auto_resources may contain only task_kind and gpu_mem")
+        return tuple(fields)
+    resources = resources or {}
+    result = []
+    if task_kind is None:
+        result.append("task_kind")
+    if resources.get("gpu_mem") is None and resources.get("gpu_memory_mb") is None:
+        result.append("gpu_mem")
+    return tuple(result)
+
+
+def bind_task_resources(code, inputs, kind, resources, auto, model_anchor=None):
+    """Bind per invocation without changing the shared task declaration."""
+    signals = infer_task_signals(code or "", inputs)
+    bound = dict(resources)
+    if not model_anchor:
+        if "task_kind" in auto:
+            if "gpu_mem" not in auto and bound.get("gpu_mem", 0) > 0:
+                kind = "gpu"
+            elif signals["kind"] == "gpu" and "gpu_mem" not in auto:
+                kind = "cpu"  # An explicit zero opts out of automatic GPU allocation.
+            elif signals["kind"] != "gpu" and bound.get("io_num", 0) > 0:
+                kind = "io"
+            else:
+                kind = signals["kind"] or "cpu"
+        if "gpu_mem" in auto:
+            bound["gpu_mem"] = signals["gpu_mem"] if kind == "gpu" else 0
+    kind, bound = normalize_task_semantics(task_kind=kind, resources=bound, model_anchor=model_anchor)
+    return kind, bound, signals
 
 
 def model_anchor_gpu_mem_mb(model_anchor: Dict[str, Any] | None) -> int:

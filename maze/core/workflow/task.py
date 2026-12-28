@@ -1,8 +1,10 @@
 import time
 from typing import Any,Dict
+from maze.utils.resource_infer import infer_task_signals
 from maze.core.workflow.resources import (
     DEFAULT_TASK_KIND,
-    normalize_task_semantics,
+    automatic_fields,
+    bind_task_resources,
     normalize_resources,
 )
 
@@ -19,6 +21,9 @@ class CodeTask():
         self.effective_resources = None
         self.resource_decision = None
         self.resource_context = None
+        self.result_summary = None
+        self.auto_resources = ()
+        self.resource_signals = {}
         self.task_input = None
         self.task_output = None
         self.code_str = None
@@ -53,25 +58,60 @@ class CodeTask():
         retry_backoff_seconds:float=0,
         retry_on:list[str]|None=None,
         timeout_seconds:float|None=None,
+        auto_resources=None,
     ):
         '''save task info'''
 
         self.task_input=task_input
         self.task_output=task_output
         self.code_str=code_str
+        self.resource_signals = infer_task_signals(code_str or '')
         self.code_ser=code_ser
         self.declared_resources = normalize_resources(resources)
-        self.task_kind, self.resources = normalize_task_semantics(
-            task_kind=task_kind,
-            resources=resources,
-            model_anchor=model_anchor,
-        )
-        self.file_context=file_context
+        self.auto_resources = automatic_fields(task_kind, resources, auto_resources)
+        if "gpu_mem" in self.auto_resources and not model_anchor:
+            # SDK estimates are provisional. Keep the user declaration distinct.
+            self.declared_resources["gpu_mem"] = 0
+        self.task_kind = task_kind
         self.model_anchor=model_anchor
+        self.bind_resources()
+        self.file_context=file_context
         self.max_retries=max_retries
         self.retry_backoff_seconds=retry_backoff_seconds or 0
         self.retry_on=retry_on
         self.timeout_seconds=timeout_seconds
+
+    def is_inference(self) -> bool:
+        anchor = self.model_anchor or {}
+        if anchor.get("local_model") or anchor.get("model"):
+            return True
+        params = (self.task_input or {}).get("input_params") or {}
+        # The caller of a remote model can retain a CPU lease.
+        if {"model", "base_url"} <= {param.get("key") for param in params.values()}:
+            return True
+        return bool(self.resource_signals.get("generation"))
+
+    def bind_resources(self, tasks=None):
+        inputs = {}
+        for param in (self.task_input or {}).get("input_params", {}).values():
+            name = param.get("key")
+            if name not in self.resource_signals["parameters"]:
+                continue
+            if param.get("input_schema") == "from_user" and param.get("has_value", True):
+                inputs[name] = param.get("value")
+            elif param.get("input_schema") in ("from_run", "from_task"):
+                # An unresolved reference must not fall back to a function default.
+                inputs[name] = None
+                if tasks and param["input_schema"] == "from_task":
+                    parent, _, port = str(param.get("value")).partition(".output.")
+                    result = getattr(tasks.get(parent), "result_summary", None)
+                    value = result.get(port) if isinstance(result, dict) else None
+                    if isinstance(value, (str, int, float, bool)):
+                        inputs[name] = value
+        self.task_kind, self.resources, self.resource_signals = bind_task_resources(
+            self.code_str, inputs, self.task_kind, self.declared_resources,
+            self.auto_resources, self.model_anchor,
+        )
 
     def to_json(self) -> Dict[str, Any]:
         return {

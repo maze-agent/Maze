@@ -115,6 +115,7 @@ class TaskRuntime():
             "attempts": [],
         }
         self.invocation_correction_count = 0
+        self.invocation_retries = 0
         self.standby_worker_lease = None
         self.execution_backend = None
 
@@ -145,7 +146,21 @@ class TaskRuntime():
             return False
         if not error.get("retryable", False):
             return False
-        return self.attempt <= self.max_retries
+        return self.attempt + self.invocation_retries <= self.max_retries
+
+    def invocation_policy(self) -> dict:
+        deadline = self.scheduling_context.get("workflow_deadline")
+        if self.timeout_seconds is not None and self.started_time is not None:
+            task_deadline = self.started_time + self.timeout_seconds
+            deadline = min(deadline, task_deadline) if deadline is not None else task_deadline
+        remaining = self.max_retries - max(0, self.attempt - 1) - self.invocation_retries
+        return {
+            "attempt": self.attempt,
+            "enabled": "invocation_error" in self.retry_on,
+            "remaining": int(remaining > 0 and self.invocation_correction_count == 0),
+            "deadline": deadline,
+            "backoff": self.retry_backoff_seconds,
+        }
 
     def schedule_retry(self, error: Dict[str, Any]):
         self.last_error = error
@@ -177,6 +192,8 @@ class WorkflowRuntime():
         self.workflow_id: str = workflow_id
         self.tasks: Dict[str, TaskRuntime] = {}
         self.completed_value_tasks = 0
+        self.remaining_inference_depth = None
+        self._finished_by_depth: Dict[int, int] = {}
         self.ref_to_taskid = {}
  
     def add_task(self, task:TaskRuntime):
@@ -185,6 +202,8 @@ class WorkflowRuntime():
         '''
         existing_task = self.tasks.get(task.task_id)
         if existing_task is None:
+            if self.remaining_inference_depth is None:
+                self.remaining_inference_depth = task.scheduling_context.get("remaining_inference_depth")
             self.tasks[task.task_id] = task
             return True
         return existing_task is task
@@ -218,6 +237,13 @@ class WorkflowRuntime():
     def set_task_result(self, task:TaskRuntime,result:Dict):
         if task.status != "finished" and task.scheduling_context.get("is_value_task"):
             self.completed_value_tasks += 1
+            # Count each inference once, even when several parents share a sink.
+            depth = task.scheduling_context.get("inference_depth")
+            if self.remaining_inference_depth is not None and depth:
+                finished = self._finished_by_depth.get(depth, 0) + 1
+                self._finished_by_depth[depth] = finished
+                if finished == task.scheduling_context["inference_width"]:
+                    self.remaining_inference_depth -= 1
         self.tasks[task.task_id].result = result
         self.tasks[task.task_id].status = "finished"
 
@@ -246,6 +272,10 @@ class WorkflowRuntimeManager():
     def completed_value_tasks(self, workflow_id: str) -> int:
         workflow = self.workflows.get(workflow_id)
         return workflow.completed_value_tasks if workflow is not None else 0
+
+    def remaining_inference_depth(self, workflow_id: str) -> int | None:
+        workflow = self.workflows.get(workflow_id)
+        return workflow.remaining_inference_depth if workflow is not None else None
     
     def _get_workflow_by_ref(self, ref):
         if ref not in self.ref_to_workflow_id:
@@ -305,6 +335,7 @@ class WorkflowRuntimeManager():
                 file_context=file_context,
                 model_route=task.model_route,
                 model_resource_observer=task.model_resource_observer,
+                invocation_policy=task.invocation_policy(),
             )
         except Exception:
             pool.release(lease, discard=True)
@@ -410,6 +441,7 @@ class WorkflowRuntimeManager():
                 file_context=attempt_file_context,
                 model_route=task.model_route,
                 model_resource_observer=task.model_resource_observer,
+                invocation_policy=task.invocation_policy(),
             )
             task.execution_backend = "ray_task"
 

@@ -9,6 +9,7 @@ import {
   FileDoneOutlined,
   NodeIndexOutlined,
 } from '@ant-design/icons';
+import InvocationRecovery from '@/components/InvocationRecovery';
 import { api } from '@/api/client';
 import { useWorkflowStore } from '@/stores/workflowStore';
 import CustomTaskEditor from '@/components/CustomTaskEditor';
@@ -1033,9 +1034,11 @@ function RuntimePanel({ task, runTiming }: { task: WorkbenchTask; runTiming: Run
       />
       <section className="workbench-inspector-section">
         <div className="workbench-inspector-section-title">FAULT TOLERANCE TRACE</div>
-        {faultAttempts.length === 0 ? (
+        <InvocationRecovery trace={task.faultTolerance} />
+        {!faultAttempts.length && !task.faultTolerance?.invocations?.length && (
           <Text type="secondary">No fault-tolerance action recorded.</Text>
-        ) : (
+        )}
+        {faultAttempts.length > 0 && (
           <div className="workbench-inspector-subsection">
             <Space size={[4, 4]} wrap>
               <Tag color={task.faultTolerance?.status === 'recovered' ? 'green' : task.faultTolerance?.status === 'failed' ? 'red' : 'blue'}>

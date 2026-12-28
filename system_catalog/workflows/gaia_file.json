@@ -67,14 +67,6 @@
             {
               "name": "context",
               "dataType": "any"
-            },
-            {
-              "name": "file_name",
-              "dataType": "any"
-            },
-            {
-              "name": "content_sha256",
-              "dataType": "any"
             }
           ],
           "resources": {
@@ -100,15 +92,6 @@
           "taskPath": "tasks/gaia_reason_answer.py",
           "functionName": "gaia_model_answer",
           "inputs": [
-            {
-              "name": "dag_id",
-              "dataType": "any",
-              "source": "task",
-              "taskSource": {
-                "taskId": "file",
-                "outputKey": "dag_id"
-              }
-            },
             {
               "name": "question",
               "dataType": "str",
@@ -159,34 +142,6 @@
             {
               "name": "answer",
               "dataType": "any"
-            },
-            {
-              "name": "answer_feature",
-              "dataType": "any"
-            },
-            {
-              "name": "style",
-              "dataType": "any"
-            },
-            {
-              "name": "dag_id",
-              "dataType": "any"
-            },
-            {
-              "name": "curr_task_feat",
-              "dataType": "any"
-            },
-            {
-              "name": "start_time",
-              "dataType": "any"
-            },
-            {
-              "name": "end_time",
-              "dataType": "any"
-            },
-            {
-              "name": "time_record",
-              "dataType": "any"
             }
           ],
           "resources": {
@@ -219,15 +174,6 @@
           "taskPath": "tasks/gaia_reason_answer.py",
           "functionName": "gaia_model_answer",
           "inputs": [
-            {
-              "name": "dag_id",
-              "dataType": "any",
-              "source": "task",
-              "taskSource": {
-                "taskId": "file",
-                "outputKey": "dag_id"
-              }
-            },
             {
               "name": "question",
               "dataType": "str",
@@ -277,34 +223,6 @@
           "outputs": [
             {
               "name": "answer",
-              "dataType": "any"
-            },
-            {
-              "name": "answer_feature",
-              "dataType": "any"
-            },
-            {
-              "name": "style",
-              "dataType": "any"
-            },
-            {
-              "name": "dag_id",
-              "dataType": "any"
-            },
-            {
-              "name": "curr_task_feat",
-              "dataType": "any"
-            },
-            {
-              "name": "start_time",
-              "dataType": "any"
-            },
-            {
-              "name": "end_time",
-              "dataType": "any"
-            },
-            {
-              "name": "time_record",
               "dataType": "any"
             }
           ],
@@ -357,24 +275,6 @@
               }
             },
             {
-              "name": "feature_one",
-              "dataType": "dict",
-              "source": "task",
-              "taskSource": {
-                "taskId": "answer-one",
-                "outputKey": "answer_feature"
-              }
-            },
-            {
-              "name": "feature_two",
-              "dataType": "dict",
-              "source": "task",
-              "taskSource": {
-                "taskId": "answer-two",
-                "outputKey": "answer_feature"
-              }
-            },
-            {
               "name": "dag_id",
               "dataType": "any",
               "source": "task",
@@ -412,22 +312,6 @@
             },
             {
               "name": "final_answer",
-              "dataType": "any"
-            },
-            {
-              "name": "curr_task_feat",
-              "dataType": "any"
-            },
-            {
-              "name": "start_time",
-              "dataType": "any"
-            },
-            {
-              "name": "end_time",
-              "dataType": "any"
-            },
-            {
-              "name": "time_record",
               "dataType": "any"
             }
           ],

@@ -3,14 +3,9 @@
 from __future__ import annotations
 
 import os
-import time
 
 from maze import task
-from workflows.gaia._common import (
-    GAIA_FINAL_ANSWER_RULES,
-    empty_time_record,
-    text_features,
-)
+from workflows.gaia._common import GAIA_FINAL_ANSWER_RULES
 
 
 GPU_RESOURCES = {"cpu_num": 1, "gpu_mem": 8192, "io_num": 0}
@@ -28,8 +23,6 @@ def _model_route() -> tuple[str, str]:
 def gaia_fuse_answers(
     answer_one: str,
     answer_two: str,
-    feature_one: dict[str, object],
-    feature_two: dict[str, object],
     dag_id: str,
     question: str,
     temperature: float,
@@ -37,7 +30,6 @@ def gaia_fuse_answers(
 ) -> dict[str, object]:
     from workflows._inference import chat
 
-    start_time = time.time()
     base_url, model = _model_route()
     prompt = (
         "Synthesize the two independent candidate answers below. Correct any "
@@ -56,17 +48,4 @@ def gaia_fuse_answers(
         max_tokens=int(max_tokens),
         chat_template_kwargs={"enable_thinking": False},
     )
-    prompt_features = text_features(prompt)
-    return {
-        "dag_id": dag_id,
-        "final_answer": final_answer,
-        "curr_task_feat": {
-            "prompt_length": prompt_features["text_length"],
-            "prompt_token_count": prompt_features["token_count"],
-            "answer_one_length": feature_one["answer_length"],
-            "answer_two_length": feature_two["answer_length"],
-        },
-        "start_time": start_time,
-        "end_time": time.time(),
-        "time_record": empty_time_record(),
-    }
+    return {"dag_id": dag_id, "final_answer": final_answer}

@@ -97,6 +97,7 @@ def context_for_task(
     code_ser: str | None = None,
     task_input: dict | None = None,
     model_anchor: dict | None = None,
+    direct_model: dict | None = None,
 ) -> ResourceContext:
     anchor = model_anchor or {}
     model = anchor.get("local_model") or anchor.get("model")
@@ -129,9 +130,14 @@ def context_for_task(
             str(anchor.get("dtype") or anchor.get("torch_dtype") or ""),
             tuple(sorted(features.items())),
         )
+    identity = (code_str or "", code_ser or "")
+    if direct_model:
+        # Direct inference stays in task scope. Managed instances own a separate allocator.
+        identity += (direct_model["checkpoint_fingerprint"],)
+        dtype = direct_model.get("dtype") or dtype
     return ResourceContext(
         "task",
-        _fingerprint((code_str or "", code_ser or "")),
+        _fingerprint(identity),
         dtype=dtype,
         features=tuple(sorted(features.items())),
     )
@@ -166,6 +172,7 @@ def recommend_resources(
     *,
     model_anchor: dict | None = None,
     failure: dict | None = None,
+    direct_model: dict | None = None,
 ) -> ResourceDecision:
     # Import at the public boundary; workflow normalization itself stays policy-free.
     from maze.core.workflow.resources import normalize_resources
@@ -175,6 +182,9 @@ def recommend_resources(
     history = history or {}
     sources = ["declared"]
     amount = positive_int(effective.get("gpu_mem"))
+    if direct_model and positive_int(direct_model.get("gpu_mem")):
+        amount = max(amount, positive_int(direct_model["gpu_mem"]))
+        sources = [direct_model["source"]]
     estimate = model_memory_mib(model_anchor)
     if estimate > amount:
         amount = estimate

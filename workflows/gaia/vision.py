@@ -3,18 +3,16 @@
 from __future__ import annotations
 
 from base64 import b64encode
-import time
 
 from maze import MaClient, task, workflow
 
-from workflows.gaia._common import empty_time_record, read_input_file, text_features
+from workflows.gaia._common import read_input_file
 
 
 IMAGE_EXTENSIONS = frozenset({".bmp", ".gif", ".jpeg", ".jpg", ".png", ".webp"})
 
 
 @task(
-    resources={"cpu": 1},
     max_retries=1,
     retry_on=["node_lost", "resource_unavailable", "artifact_error"],
 )
@@ -23,7 +21,6 @@ def task1_image_process(
     question: str,
     supplementary_path: str,
 ) -> dict[str, object]:
-    start_time = time.time()
     if not question:
         raise ValueError(f"task {dag_id} missing Question")
     file_info = read_input_file(
@@ -31,34 +28,17 @@ def task1_image_process(
         allowed_extensions=IMAGE_EXTENSIONS,
         kind="image",
     )
-    image_feature = {
-        "file_name": file_info["file_name"],
-        "file_extension": file_info["file_extension"],
-        "mime_type": file_info["mime_type"],
-        "content_sha256": file_info["content_sha256"],
-        "size_bytes": file_info["size_bytes"],
-        **text_features(question),
-    }
     return {
-        "dag_id": dag_id,
         "image_base64": b64encode(bytes(file_info["content"])).decode("ascii"),
         "mime_type": file_info["mime_type"],
-        "image_feature": image_feature,
-        "curr_task_feat": None,
-        "succ_task_feat": {"task2_vlm_process": image_feature},
-        "start_time": start_time,
-        "end_time": time.time(),
-        "time_record": empty_time_record(),
     }
 
 
-@task(resources={"cpu": 1}, max_retries=0)
+@task(max_retries=0)
 def task2_vlm_process(
-    dag_id: str,
     question: str,
     image_base64: str,
     mime_type: str,
-    image_feature: dict[str, object],
     base_url: str,
     model: str,
     api_key: str,
@@ -68,7 +48,6 @@ def task2_vlm_process(
     from workflows._inference import chat
     from workflows.gaia._common import gaia_question_prompt
 
-    start_time = time.time()
     prompt = gaia_question_prompt(question, "", "")
     answer = chat(
         [{
@@ -89,29 +68,12 @@ def task2_vlm_process(
         max_tokens=max_tokens,
         temperature=temperature,
     )
-    return {
-        "dag_id": dag_id,
-        "vlm_answer": answer,
-        "curr_task_feat": image_feature,
-        "start_time": start_time,
-        "end_time": time.time(),
-        "time_record": empty_time_record(),
-    }
+    return {"vlm_answer": answer}
 
 
-@task(resources={"cpu": 1})
-def task3_output_final_answer(
-    dag_id: str,
-    vlm_answer: str,
-) -> dict[str, object]:
-    start_time = time.time()
-    return {
-        "dag_id": dag_id,
-        "final_answer": vlm_answer,
-        "start_time": start_time,
-        "end_time": time.time(),
-        "time_record": empty_time_record(),
-    }
+@task
+def task3_output_final_answer(vlm_answer: str) -> dict[str, object]:
+    return {"final_answer": vlm_answer}
 
 
 @workflow
@@ -131,21 +93,16 @@ def gaia_vision(
         supplementary_path=supplementary_path,
     )
     answered = task2_vlm_process(
-        dag_id=prepared.dag_id,
         question=question,
         image_base64=prepared.image_base64,
         mime_type=prepared.mime_type,
-        image_feature=prepared.image_feature,
         base_url=vision_base_url,
         model=vision_model,
         api_key=vision_api_key,
         temperature=temperature,
         max_tokens=max_tokens,
     )
-    output = task3_output_final_answer(
-        dag_id=answered.dag_id,
-        vlm_answer=answered.vlm_answer,
-    )
+    output = task3_output_final_answer(vlm_answer=answered.vlm_answer)
     return {"final_answer": output.final_answer}
 
 
