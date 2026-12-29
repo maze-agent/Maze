@@ -60,6 +60,7 @@ class TaskRuntime():
         resource_context: Dict | None = None,
         resource_decision: Dict | None = None,
         declared_resources: Dict | None = None,
+        prefetch_hint: Dict | None = None,
     ):
         self.status = "ready" #ready,running,finished
         self.workflow_id: str = workflow_id
@@ -80,6 +81,7 @@ class TaskRuntime():
         self.model_anchor: Dict[str, Any] | None = model_anchor
         self.scheduling_context: Dict[str, Any] = dict(scheduling_context or {})
         self.scheduling_metadata: Dict[str, Any] = {}
+        self.prefetch_hint = prefetch_hint
         self.model_route: Dict[str, Any] | None = None
         self.model_resource_observer: Dict[str, Any] | None = None
         self.code_str: str = code_str

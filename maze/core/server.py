@@ -12,6 +12,7 @@ from pathlib import Path
 from fastapi.middleware.cors import CORSMiddleware
 from typing import Optional, Dict, Any,List
 from urllib.parse import urlsplit, urlunsplit
+from weakref import WeakValueDictionary
 from maze.core.path.path import (
     MaPath,
     SchedulerUnavailableError,
@@ -21,7 +22,7 @@ from maze.core.path.path import (
     validate_run_workflow_file_context,
 )
 from fastapi import FastAPI, WebSocket, Request, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel
 from maze.core.workflow.task import CodeTask
 from maze.core.files.artifact_store import LocalCASArtifactStore, sha256_bytes
@@ -321,7 +322,7 @@ def _redact_artifact_secrets(value: Any) -> Any:
         return {
             key: _redact_artifact_secrets(item)
             for key, item in value.items()
-            if str(key).lower() not in {
+            if not str(key).startswith("_sa") and str(key).lower() not in {
                 "capability",
                 "artifact_capability",
                 "authorization",
@@ -885,9 +886,52 @@ async def list_runs(
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
-@app.get("/runs/{run_id}")
-async def get_run(run_id: str, public_only: bool = False):
+async def _wait_run_terminal(core: MaPath, run_id: str, seconds: float) -> bool:
+    """Wait for a durable terminal update without consuming workflow events."""
+    run = core.static_runs.get(run_id) or core.dynamic_runs.get(run_id)
+    if run is None:
+        # A historical run or an unknown id follows the ordinary lookup path.
+        return True
+    if not hasattr(core, "_run_waiters"):
+        core._run_waiters = WeakValueDictionary()
+    waiter = core._run_waiters.get(run_id)
+    if waiter is None or waiter.done():
+        waiter = asyncio.get_running_loop().create_future()
+        core._run_waiters[run_id] = waiter
+    # Check after registration so a completion during setup is never lost.
+    def finished():
+        if not run.is_terminal():
+            return False
+        return run.status != "succeeded" or not any(
+            c.get("status") == "pending" for c in getattr(run, "finish_continuations", {}).values()
+        )
+
+    if finished():
+        return True
     try:
+        await asyncio.wait_for(asyncio.shield(waiter), timeout=seconds)
+    except asyncio.TimeoutError:
+        return finished()
+    return True
+
+
+@app.get("/runs/{run_id}", name="get_run")
+async def get_run_response(run_id: str, public_only: bool = False, wait_seconds: float = 0):
+    payload = await get_run(run_id, public_only=public_only, wait_seconds=wait_seconds)
+    if isinstance(payload, Response):
+        return payload
+    # Core already returns JSON-safe, redacted snapshots. Avoid traversing every
+    # DAG field again in FastAPI's generic encoder. Keep its fallback for legacy values.
+    try:
+        return JSONResponse(payload)
+    except (TypeError, ValueError):
+        return payload
+
+
+async def get_run(run_id: str, public_only: bool = False, wait_seconds: float = 0):
+    try:
+        if wait_seconds > 0 and not await _wait_run_terminal(mapath, run_id, min(wait_seconds, 20.0)):
+            return Response(status_code=204)
         snapshot = await mapath.get_run_snapshot(run_id)
         if snapshot.get("kind") == "static":
             store = mapath.static_run_store

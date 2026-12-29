@@ -271,6 +271,7 @@ class Scheduler():
         self._scheduler_event_sender_failure = None
         self.scheduler_event_thread = None
         self._shutdown_event = threading.Event()
+        self._dispatch_ready = threading.Event()
         self.port1 = port1
         self.port2 = port2
         self.ray_head_port = ray_head_port
@@ -281,7 +282,8 @@ class Scheduler():
         self.ray_cleanup_complete_event = ray_cleanup_complete_event
         self.owner_node_sender = owner_node_sender
 
-        self.resource_manager = ResourceManager()
+        self._placement_changed = threading.Event()
+        self.resource_manager = ResourceManager(on_release=self._placement_changed.set)
         self.resource_manager.set_scheduling_policy(self._node_scheduling_policy(node_scheduling_policy))
         self.llm_instance_manager = LlmInstanceManager(owner_id=self.owner_id)
         self.standby_worker_pool = StandbyWorkerPoolManager.from_env()
@@ -293,7 +295,7 @@ class Scheduler():
             remaining_inference_depth=self.workflow_manager.remaining_inference_depth,
         )
         self.strategy = self.scheduling_strategy.name
-        self.task_queues = HeterogeneousTaskQueues(self.scheduling_strategy)
+        self.task_queues = HeterogeneousTaskQueues(self.scheduling_strategy, on_put=self._placement_changed.set)
         self._model_waiting: Dict[tuple[str, str], List[QueuedTask]] = {}
         self._model_waiting_lock = threading.Lock()
         self.llm_instance_queue: Queue = queue.Queue()
@@ -382,6 +384,10 @@ class Scheduler():
     def _request_shutdown(self) -> None:
         event = self.__dict__.setdefault("_shutdown_event", threading.Event())
         event.set()
+        if hasattr(self, "_dispatch_ready"):
+            self._dispatch_ready.set()
+        if hasattr(self, "_placement_changed"):
+            self._placement_changed.set()
 
     def _join_scheduler_producers(self) -> bool:
         deadline = time.monotonic() + SCHEDULER_PRODUCER_STOP_TIMEOUT_SECONDS
@@ -1866,6 +1872,12 @@ class Scheduler():
         if pool is None:
             return
         pool.ensure_for_nodes(self.resource_manager.nodes)
+        if pool.prefetch:
+            try:
+                pool.prefetch.tick(pool, self.task_queues, self.resource_manager, self._stopped_workflows())
+            except Exception:
+                logger.warning("Disabling failed optional model prefetch", exc_info=True)
+                pool.prefetch = None
 
     def get_queue_snapshot(self):
         now = time.time()
@@ -2649,6 +2661,7 @@ class Scheduler():
                             resource_context=message_data.get("resource_context"),
                             resource_decision=message_data.get("resource_decision"),
                             declared_resources=message_data.get("declared_resources"),
+                            prefetch_hint=message_data.get("prefetch_hint"),
                         )
                         task_runtime.set_priority(message_data.get('priority', 0))
                         self.task_queues.put(task_runtime)
@@ -2776,6 +2789,10 @@ class Scheduler():
             elif llm_instance_message.message_type == "stop_llm_instance":
                 self._queue_llm_stop(message_data)
 
+    def _mark_dispatch_published(self, task: TaskRuntime) -> None:
+        task.dispatch_published = True
+        self._dispatch_ready.set()
+
     def _submit_thread(self,port2:int):
         logger.info(f"Submit start")
         socket_to_main = self._thread_scheduler_event_socket(port2)
@@ -2785,6 +2802,9 @@ class Scheduler():
                 continue
             if self._shutdown_requested():
                 return
+            # Clear before inspecting the queues. Capacity returned during this
+            # scan must wake us even if the release precedes the wait.
+            self._placement_changed.clear()
             dispatched_or_removed = False
             attempted_head = False
             now = time.time()
@@ -2906,6 +2926,14 @@ class Scheduler():
                         self.task_queues.pop_head(queue_name, self.cur_ready_task)
                         self.cur_ready_task.pending_reason = None
                         selection.decision.update(model_route_decision)
+                        prefetch = self.standby_worker_pool.prefetch
+                        if prefetch and self.cur_ready_task.prefetch_hint:
+                            try:
+                                selection.decision["model_prefetch"] = prefetch.dispatch(
+                                    selected_node.node_id, self.cur_ready_task
+                                )
+                            except Exception:
+                                logger.warning("Failed to capture optional prefetch status", exc_info=True)
                         selection.decision = self._public_schedule_decision(self.cur_ready_task, selection.decision)
                         self.cur_ready_task.last_schedule_decision = selection.decision
                         # Run task
@@ -2956,11 +2984,7 @@ class Scheduler():
                             socket_to_main,
                             message,
                             outbound_messages,
-                            lambda task=dispatched_task: setattr(
-                                task,
-                                "dispatch_published",
-                                True,
-                            ),
+                            lambda task=dispatched_task: self._mark_dispatch_published(task),
                         )
 
                         self.cur_ready_task = None
@@ -3002,10 +3026,26 @@ class Scheduler():
                     self.lock.release()
 
             self._flush_scheduler_events(socket_to_main, outbound_messages)
-            if not dispatched_or_removed and attempted_head:
-                time.sleep(0.1)
-            elif not dispatched_or_removed:
-                time.sleep(0.05)
+            if not dispatched_or_removed:
+                self._placement_changed.wait(0.1 if attempted_head else 0.05)
+
+    def _wait_for_activity(self, refs: list, timeout: float) -> None:
+        """Wait outside the scheduler lock. Only the next locked scan may claim results."""
+        if not refs:
+            self._dispatch_ready.wait(timeout)
+            return
+
+        # A new short task can arrive while a long task is running. Bound the
+        # wait on a stale list without repeating the full maintenance loop.
+        deadline = time.monotonic() + timeout
+        while not self._dispatch_ready.is_set():
+            remaining = deadline - time.monotonic()
+            # Ray truncates sub-millisecond timeouts to zero.
+            if remaining < 0.001:
+                return
+            ready, _ = ray.wait(refs, num_returns=1, timeout=min(remaining, 0.01))
+            if ready:
+                return
 
     def _supervisor_thread(self, port2:int):
         logger.info(f"Supervisor start")
@@ -3025,6 +3065,9 @@ class Scheduler():
                     outbound_messages,
                 )
 
+                # Publication uses the same lock. Clear before taking the
+                # snapshot so any later dispatch wakes us, including during flush.
+                self._dispatch_ready.clear()
                 running_task_refs:List = [
                     task.object_ref
                     for task in self.workflow_manager.get_running_tasks()
@@ -3206,8 +3249,8 @@ class Scheduler():
                             outbound_messages=outbound_messages,
                         )
             self._flush_scheduler_events(socket_to_main, outbound_messages)
-            if sleep_seconds > 0:
-                time.sleep(sleep_seconds)
+            if sleep_seconds > 0 and not self._shutdown_requested():
+                self._wait_for_activity(running_task_refs, sleep_seconds)
 
     def _launch_ray_head(self):
         command = build_ray_command(

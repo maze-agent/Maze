@@ -66,8 +66,33 @@ def infer(text: str):
 failed allocation sizes use bytes internally. If the policy needs more than the
 configured limit, it reports the reason instead of truncating its estimate.
 
-The policy considers the declared minimum, checkpoint weight estimate, matching
-successful observations with 15% headroom, and previous OOM demand lower bounds.
+Maze takes the maximum of the declared minimum, checkpoint estimate, historical
+peak with headroom and the OOM lower bound. For task-owned GPU memory, the peak
+remains the largest successful observation for the matching profile. The latest
+eight positive measurements determine the headroom. No additional task inputs
+or annotations are required.
+
+| Recent measurements | Headroom above the historical peak |
+|---|---|
+| 0–3 | 15% when a peak exists |
+| 4–7 | At least 14%, 13%, 12% and 11% respectively |
+| 8 | At least 10% |
+
+From four measurements onward, the margin is 10% plus the larger of the
+population coefficient of variation and one percentage point per missing
+sample, capped at 15%. A coefficient of variation of 5% restores the full
+margin. A new peak more than 10% above the recent maximum starts a fresh
+window. A CUDA OOM clears the window and keeps any learned OOM lower bound.
+Older profiles start with an empty window and retain their peak and OOM history.
+
+Inspect `resource_decision.peak_policy` for `window_samples`, `cv` and
+`margin_pct` on tasks with observed peaks. The coefficient of variation is
+a ratio, or null while there are too few samples. These fields describe the
+historical estimate. Other lower bounds may determine the effective request.
+Existing leases keep their original reservations. Shared GPU placement still
+reserves 10% of device capacity separately. Managed model instances and OOM
+recovery retain 15% headroom.
+
 For a CUDA OOM it includes the allocation that failed, when the backend reports
 it, and uses bounded fallback growth (25% or 256 MiB). An OOM observation is not
 treated as a successful peak measurement. Execution retries remain governed by
@@ -146,7 +171,7 @@ Run the deterministic suite:
 
 ```bash
 conda activate maze
-python -m pytest -q tests/test_resource_adaptation.py
+python -m pytest -q tests/test_resource_adaptation.py tests/test_adaptive_peak.py
 ```
 
 Start a local GPU Head and opt into the integration suite:

@@ -109,6 +109,7 @@ def direct_model_estimate(model: str, dtype: str | None = None) -> dict:
                 json.dumps([str(directory), version]).encode()
             ).hexdigest(),
             "source": source,
+            "relative_model": str(directory.relative_to(root)),
         }
     except (OSError, RuntimeError, ValueError, TypeError, AttributeError, OverflowError):
         return {}

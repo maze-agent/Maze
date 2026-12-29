@@ -345,11 +345,15 @@ class MaClient:
         run_id: str,
         *,
         request_timeout: Optional[float] = None,
+        wait_seconds: float = 0,
     ) -> dict:
-        response = requests.get(
-            f"{self.server_url}/runs/{run_id}",
-            **self._request_kwargs(request_timeout),
-        )
+        """Optionally wait up to 20 seconds and return {} if the run is still active."""
+        kwargs = self._request_kwargs(request_timeout)
+        if wait_seconds > 0:
+            kwargs["params"] = {"wait_seconds": wait_seconds}
+        response = requests.get(f"{self.server_url}/runs/{run_id}", **kwargs)
+        if wait_seconds > 0 and response.status_code == 204:
+            return {}
         if response.status_code != 200:
             raise Exception(f"Failed to get run: {response.status_code}, {response.text}")
 
@@ -501,8 +505,12 @@ class MaClient:
         self,
         run_id: str,
         timeout: Optional[float] = None,
-        poll_interval: float = 0.5,
+        poll_interval: Optional[float] = None,
     ) -> dict:
+        """Wait for completion. An explicit poll interval selects periodic polling."""
+        long_poll = poll_interval is None
+        if poll_interval is None:
+            poll_interval = 0.5
         terminal_statuses = {"succeeded", "failed", "cancelled", "timed_out", "interrupted"}
         deadline = None if timeout is None else time.monotonic() + timeout
         while True:
@@ -516,7 +524,17 @@ class MaClient:
                 else self._bounded_request_timeout(remaining)
             )
             try:
-                run = self.get_run(run_id, request_timeout=request_timeout)
+                if long_poll:
+                    # Leave time to serialize and deliver the response before the HTTP timeout.
+                    http_timeout = self.request_timeout if request_timeout is None else request_timeout
+                    wait_seconds = 20.0 if http_timeout is None else min(20.0, http_timeout * 0.8)
+                    run = self.get_run(run_id, request_timeout=request_timeout, wait_seconds=wait_seconds)
+                    if not run:
+                        continue
+                    # Older heads ignore wait_seconds and return an active snapshot.
+                    long_poll = False
+                else:
+                    run = self.get_run(run_id, request_timeout=request_timeout)
             except requests.exceptions.Timeout as exc:
                 if deadline is None:
                     raise

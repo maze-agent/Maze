@@ -31,6 +31,7 @@ from maze.core.workflow.static_run import (
     FINAL_OUTPUT_REFS_UNSET,
     StaticRun,
     StaticRunStore,
+    TERMINAL_STATIC_RUN_STATUSES,
     static_run_summary,
 )
 from maze.core.application.spec import build_app_workflow
@@ -450,7 +451,11 @@ class MaPath:
         self._cleanup_complete = cleanup_complete
         if cleanup_complete:
             self._close_scheduler_channels()
-            self._release_core_process_lease()
+            try:
+                if getattr(self, "static_run_store", None) is not None:
+                    self.static_run_store.close()
+            finally:
+                self._release_core_process_lease()
         if not cleanup_complete:
             self._cleanup_started = False
         return cleanup_complete
@@ -858,7 +863,10 @@ class MaPath:
             "attempt": copy.deepcopy(task_attempts.get(key)),
             "had_pre_dispatch_rejection": key in pre_dispatch_rejections,
             "run": run,
-            "run_state": copy.deepcopy(run.__dict__) if run is not None else None,
+            "run_state": (
+                run.attempt_snapshot(data.get("task_id")) if isinstance(run, StaticRun)
+                else copy.deepcopy(run.__dict__) if run is not None else None
+            ),
             "data": data,
             "data_state": copy.deepcopy(data),
             "committed": False,
@@ -1184,6 +1192,11 @@ class MaPath:
                 "gpu_mem": signals["gpu_mem"],
                 "source": "model_name",
             }
+            if direct.get("relative_model") and task.is_inference():
+                data["prefetch_hint"] = {
+                    "model": direct["relative_model"],
+                    "key": direct["checkpoint_fingerprint"],
+                }
             if "gpu_mem" not in task.auto_resources:
                 direct.pop("gpu_mem", None)
         context = context_for_task(
@@ -1515,10 +1528,9 @@ class MaPath:
                 raise RuntimeError("Workflow root tasks changed during submission")
 
             dispatch = static_run._dispatch
-            dispatch["artifact_status"] = (
-                "ready" if artifact_enabled else "none"
-            )
-            self._persist_static_run(run_id)
+            if artifact_enabled:
+                dispatch["artifact_status"] = "ready"
+                self._persist_static_progress(static_run)
 
             self._record_static_event(run_id, {
                 "type": "start_workflow",
@@ -1531,13 +1543,13 @@ class MaPath:
             }, persist_run=False)
             # ponytail: one conservative boundary replaces per-root dispatch journals.
             dispatch["status"] = "dispatching"
-            self._persist_static_run(run_id)
+            self._persist_static_progress(static_run)
 
             for _, message in root_messages:
                 self._send_scheduler_message(message)
 
             dispatch["status"] = "active"
-            self._persist_static_run(run_id)
+            self._persist_static_progress(static_run)
             return run_id
         except Exception as exc:
             raise self._fail_workflow_dispatch(
@@ -2377,6 +2389,8 @@ class MaPath:
             else:
                 self._save_static_run_snapshot(snapshot)
             entry["snapshot_persisted"] = True
+            if dynamic:
+                self._notify_run_terminal(run_id)
 
     def _scheduler_exit_progress_for(
         self,
@@ -2922,7 +2936,7 @@ class MaPath:
             stored_event,
             snapshot=snapshot,
         )
-        self.dynamic_run_store.save_run(snapshot)
+        self._save_dynamic_snapshot(snapshot)
         que = self.async_que.get(run_id)
         if que is not None:
             await que.put({"type": "dynamic_event"})
@@ -2948,7 +2962,7 @@ class MaPath:
             stored_event,
             snapshot=snapshot,
         )
-        self.dynamic_run_store.save_run(snapshot)
+        self._save_dynamic_snapshot(snapshot)
         return stored_event
 
     async def _notify_dynamic_scheduler_event(self, run_id: str):
@@ -2956,8 +2970,28 @@ class MaPath:
         if que is not None:
             await que.put({"type": "dynamic_event"})
 
+    def _notify_run_terminal(self, run_id: str) -> None:
+        future = getattr(self, "_run_waiters", {}).get(run_id)
+        if future is None or future.done():
+            return
+
+        def wake():
+            if not future.done():
+                future.set_result(None)
+
+        try:
+            future.get_loop().call_soon_threadsafe(wake)
+        except RuntimeError:
+            # A disconnected waiter may have already closed its loop.
+            pass
+
+    def _save_dynamic_snapshot(self, snapshot):
+        self.dynamic_run_store.save_run(snapshot)
+        if snapshot.get("status") in TERMINAL_DYNAMIC_RUN_STATUSES:
+            self._notify_run_terminal(snapshot["run_id"])
+
     def _persist_dynamic_run(self, run_id:str):
-        self.dynamic_run_store.save_run(self._dynamic_run_snapshot(run_id))
+        self._save_dynamic_snapshot(self._dynamic_run_snapshot(run_id))
 
     def _dynamic_run_snapshot(self, run_id: str) -> Dict[str, Any]:
         dynamic_run = self.get_dynamic_run(run_id)
@@ -2989,8 +3023,26 @@ class MaPath:
         if static_run is not None:
             self._save_static_run_snapshot(self._static_run_snapshot(static_run))
 
+    def _persist_static_progress(self, run: StaticRun, task_id: str | None = None):
+        save = getattr(self.static_run_store, "save_progress", None)
+        if save is None or save(run, task_id) is not True:
+            self._persist_static_run(run.run_id)
+            return
+        sync_run = getattr(self.global_metrics, "sync_run", None)
+        if sync_run is not None:
+            sync_run({
+                "run_id": run.run_id, "workflow_id": run.workflow_id,
+                "status": run.status, "task_nodes": run.task_nodes,
+            })
+
     def _save_static_run_snapshot(self, snapshot: Dict[str, Any]):
         self.static_run_store.save_run(snapshot)
+        if snapshot.get("status") in TERMINAL_STATIC_RUN_STATUSES:
+            pending = snapshot.get("status") == "succeeded" and any(
+                c.get("status") == "pending" for c in snapshot.get("finish_continuations", {}).values()
+            )
+            if not pending:
+                self._notify_run_terminal(snapshot["run_id"])
         sync_run = getattr(self.global_metrics, "sync_run", None)
         if sync_run is not None:
             sync_run(snapshot)
@@ -3032,7 +3084,10 @@ class MaPath:
             stored_event,
         )
         if persist_run:
-            self._persist_static_run(run_id)
+            if task is not None:
+                self._persist_static_progress(static_run, data["task_id"])
+            else:
+                self._persist_static_run(run_id)
         return stored_event
 
     def _get_static_run_snapshot(self, run_id:str):
@@ -3657,12 +3712,20 @@ class MaPath:
                 f"Missing durable finish event for workflow {run_id}, task {task_id}"
             )
 
+        def persist_delivery(dispatched=None):
+            # Include the child's bound resources with its acknowledgement, even
+            # when a failed send already changed the in-memory task kind.
+            save = getattr(self.static_run_store, "save_continuation", None)
+            child = static_run.task_snapshot(dispatched) if dispatched is not None else None
+            if save is None or save(run_id, task_id, continuation, child) is not True:
+                self._persist_static_run(run_id)
+
         if continuation.get("task_notification") != "sent":
             queue_for_run = self.async_que.get(run_id)
             if queue_for_run is not None:
                 await queue_for_run.put(copy.deepcopy(finish_event))
             continuation["task_notification"] = "sent"
-            self._persist_static_run(run_id)
+            persist_delivery()
 
         if not continuation.get("workflow_advanced"):
             file_manifest = continuation.get("file_manifest")
@@ -3681,14 +3744,18 @@ class MaPath:
                 for ready_task_id in ready_task_ids
             }
             continuation["workflow_advanced"] = True
-            self._persist_static_run(run_id)
+            persist_delivery()
 
         for ready_task_id in continuation.get("ready_task_ids", []):
             if continuation["dispatch"].get(ready_task_id) == "sent":
                 continue
             task = workflow.tasks[ready_task_id]
-            static_run.mark_task_queued(ready_task_id)
-            self._persist_static_run(run_id)
+            if static_run.task_nodes[ready_task_id]["status"] == "pending":
+                static_run.mark_task_queued(ready_task_id)
+                self._persist_static_run(run_id)
+            else:
+                # mark_task_finished normally queued this child in the same transaction.
+                persist_delivery()
             file_context = workflow.graph.graph.get("file_context")
             data = self._task_run_payload(
                 workflow,
@@ -3699,7 +3766,7 @@ class MaPath:
             data["priority"] = await self._get_task_priority(workflow, task)
             self._send_scheduler_message({"type": "run_task", "data": data})
             continuation["dispatch"][ready_task_id] = "sent"
-            self._persist_static_run(run_id)
+            persist_delivery(ready_task_id)
 
         if static_run.status == "succeeded":
             workflow_event = continuation.get("workflow_event")
@@ -3717,14 +3784,14 @@ class MaPath:
                 run_id,
                 workflow_event,
             )
-            self._persist_static_run(run_id)
+            self._persist_static_progress(static_run, task_id)
 
             if continuation.get("workflow_notification") != "sent":
                 queue_for_run = self.async_que.get(run_id)
                 if queue_for_run is not None:
                     await queue_for_run.put(copy.deepcopy(workflow_event))
                 continuation["workflow_notification"] = "sent"
-                self._persist_static_run(run_id)
+                persist_delivery()
             if continuation.get("workflow_cleared") != "sent":
                 self._send_scheduler_message({
                     "type": "clear_workflow",
@@ -3735,10 +3802,13 @@ class MaPath:
                     ),
                 })
                 continuation["workflow_cleared"] = "sent"
-                self._persist_static_run(run_id)
+                persist_delivery()
 
         continuation["status"] = "completed"
-        self._persist_static_run(run_id)
+        if static_run.is_terminal():
+            self._persist_static_run(run_id)
+        else:
+            persist_delivery()
 
     async def _handle_dynamic_scheduler_event(
         self,

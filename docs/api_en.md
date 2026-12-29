@@ -1193,13 +1193,21 @@ pending / queued / running / succeeded / failed / cancelled / timed_out
 
 ### 9.2 Persistence
 
-Maze Core exclusively owns static run persistence under its workspace:
+Maze Core is the sole writer for each static run in its workspace.
 
 ```text
 workspace/workflow_runs/static_runs/{run_id}/
-  run.json
-  events.jsonl
+  run.json               # checkpoint
+  .state-<token>.jsonl   # optional change log during submission and execution
+  events.jsonl           # append-only event stream
 ```
+
+Read live state through the SDK, Workbench or `StaticRunStore.load_run()` to combine
+the checkpoint with any pending changes. Core synchronizes changes to task state,
+successor dispatch and notification delivery before advancing. It replaces the
+checkpoint when the log reaches its limit. After terminal delivery, `run.json`
+contains the complete snapshot. Recovery marks interrupted runs and does not
+automatically resubmit dispatched tasks.
 
 `MAZE_WORKSPACE_DIR` can override the default workspace path for compatible flows.
 

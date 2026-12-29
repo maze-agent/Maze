@@ -30,9 +30,11 @@ class HeterogeneousTaskQueues:
         strategy: SchedulingStrategy,
         *,
         clock: Callable[[], float] = time.time,
+        on_put: Callable[[], None] | None = None,
     ):
         self.strategy = strategy
         self._clock = clock
+        self._on_put = on_put
         self._queues: Dict[str, List[QueuedTask]] = {
             name: [] for name in QUEUE_NAMES
         }
@@ -55,6 +57,8 @@ class HeterogeneousTaskQueues:
             item = QueuedTask(key=key, sequence=sequence, task=task)
             self._queues[resolved_queue].append(item)
             self._not_empty.notify()
+            if self._on_put is not None:
+                self._on_put()
             return resolved_queue
 
     def peek(self, queue_name: str, now: float | None = None) -> Any | None:
@@ -88,6 +92,8 @@ class HeterogeneousTaskQueues:
             setattr(queued.task, "queue_name", resolved_queue)
             self._queues[resolved_queue].append(queued)
             self._not_empty.notify()
+            if self._on_put is not None:
+                self._on_put()
             return resolved_queue
 
     def wait_for_task(self, timeout: float | None = None) -> bool:
@@ -108,6 +114,11 @@ class HeterogeneousTaskQueues:
                     tasks.append(task)
                 out[name] = tasks
             return out
+
+    def gpu_candidates(self):
+        """Copy the latest dispatch order without rescoring or removing any tasks."""
+        with self._lock:
+            return [item.task for item in self._queues["gpu"][:64]]
 
     def queue_names(self) -> Iterable[str]:
         return QUEUE_NAMES

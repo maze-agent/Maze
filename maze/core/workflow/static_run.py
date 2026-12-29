@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 from maze.core.runs.index import RunIndex
+from maze.core.workflow.static_journal import AppendFiles, POINTER, JournalError, RunJournal, journal_path, replay
 from maze.core.scheduler.result_summary import to_json_safe
 from maze.metrics.usage import resource_usage
 from maze.core.workflow.dynamic_store import (
@@ -437,6 +438,23 @@ class StaticRun:
         self._update_task_fault_tolerance(task, fault_tolerance)
         self._touch()
 
+    def attempt_snapshot(self, task_id: str) -> Dict[str, Any]:
+        """Rollback boundary for one scheduler event, before advancing the DAG.
+
+        Only this task and its immediate children can change in this transaction.
+        Earlier events and other tasks' continuations are immutable here.
+        """
+        state = vars(self).copy()
+        state["event_log"] = self.event_log.copy()
+        state["finish_continuations"] = self.finish_continuations.copy()
+        nodes = state["task_nodes"] = self.task_nodes.copy()
+        if task_id in nodes:
+            nodes[task_id] = copy.deepcopy(nodes[task_id])
+            for child in nodes[task_id].get("children", ()):
+                if child in nodes:
+                    nodes[child] = nodes[child].copy()
+        return state
+
     def mark_task_finished(
         self,
         task_id: str,
@@ -462,7 +480,7 @@ class StaticRun:
             for candidate_id, candidate in self.task_nodes.items()
         )
         previous_state = (
-            copy.deepcopy(self.__dict__) if may_resolve_final_outputs else None
+            self.attempt_snapshot(task_id) if may_resolve_final_outputs else None
         )
         task["status"] = "succeeded"
         if started_at is not None:
@@ -617,7 +635,7 @@ class StaticRun:
             return list(self.event_log)
         return [event for event in self.event_log if int(event.get("seq", 0)) > after]
 
-    def snapshot(self) -> Dict[str, Any]:
+    def progress_fields(self) -> Dict[str, Any]:
         task_counts = self._task_counts()
         total = task_counts["total"] or 1
         completed = (
@@ -626,21 +644,8 @@ class StaticRun:
             + task_counts["cancelled"]
             + task_counts.get("timed_out", 0)
         )
-        return to_json_safe({
-            "schema": "static_run",
-            "schema_version": SCHEMA_VERSION,
-            "kind": "static",
-            "run_type": self.run_type,
-            "run_id": self.run_id,
-            "workflow_id": self.workflow_id,
+        return {
             "status": self.status,
-            "timeout_seconds": self.timeout_seconds,
-            "deadline_time": self.deadline_time(),
-            "tags": self.tags,
-            "metadata": self.metadata,
-            "run_inputs": copy.deepcopy(self.run_inputs),
-            "created_time": self.created_time,
-            "submitted_time": self.submitted_time,
             "updated_time": self.updated_time,
             "started_time": self.started_time,
             "finished_time": self.finished_time,
@@ -651,23 +656,40 @@ class StaticRun:
                 "fraction": round(completed / total, 6),
             },
             "task_counts": task_counts,
-            "task_nodes": {
-                task_id: {
-                    **task,
-                    "resource_usage": resource_usage(
-                        task.get("metrics"), task.get("duration_seconds")
-                    ),
-                }
-                for task_id, task in self.task_nodes.items()
-            },
-            "graph": self.graph,
             "event_count": len(self.event_log),
             "last_event_seq": self.event_seq,
-            "finish_continuations": self.finish_continuations,
+        }
+
+    def snapshot(self) -> Dict[str, Any]:
+        return to_json_safe({
+            "schema": "static_run",
+            "schema_version": SCHEMA_VERSION,
+            "kind": "static",
+            "run_type": self.run_type,
+            "run_id": self.run_id,
+            "workflow_id": self.workflow_id,
+            "timeout_seconds": self.timeout_seconds,
+            "deadline_time": self.deadline_time(),
+            "tags": self.tags,
+            "metadata": self.metadata,
+            "created_time": self.created_time,
+            "submitted_time": self.submitted_time,
+            **self.progress_fields(),
             "result_summary": self.result_summary,
-            "final_output_refs": to_json_safe(self.final_output_refs),
             "error_summary": self.error_summary,
+            "run_inputs": copy.deepcopy(self.run_inputs),
+            "task_nodes": {tid: self.task_snapshot(tid) for tid in self.task_nodes},
+            "graph": self.graph,
+            "finish_continuations": self.finish_continuations,
+            "final_output_refs": to_json_safe(self.final_output_refs),
         })
+
+    def task_snapshot(self, task_id: str) -> Dict[str, Any]:
+        task = self.task_nodes[task_id]
+        return {
+            **task,
+            "resource_usage": resource_usage(task.get("metrics"), task.get("duration_seconds")),
+        }
 
     def _parents_succeeded(self, task_id: str) -> bool:
         task = self.task_nodes.get(task_id) or {}
@@ -704,6 +726,13 @@ class StaticRunStore:
         _ensure_private_directory(self.runs_dir)
         self.index = RunIndex(static_run_summary)
         self._event_log_states: Dict[Path, _EventLogState] = {}
+        self._writers = AppendFiles()
+        self._journals: Dict[str, RunJournal] = {}
+        self._replayed: Dict[str, Path] = {}
+
+    def close(self):
+        with self.index.lock:
+            self._writers.close()
 
     def run_dir(self, run_id: str) -> Path:
         if not run_id or "/" in run_id or "\\" in run_id:
@@ -736,20 +765,102 @@ class StaticRunStore:
                 self.index.ready = False
                 raise
 
+    def _append_changes(self, run_id: str, changes: dict) -> bool:
+        journal = self._journals.get(run_id)
+        if journal is None:
+            return False
+        try:
+            return journal.append_changes(changes)
+        except BaseException:
+            self._retire_journal(run_id)
+            self.index.ready = False
+            raise
+
+    def save_continuation(self, run_id: str, task_id: str, state: dict, child: dict | None = None) -> bool:
+        """Internal delivery progress changes neither the Run index nor metrics."""
+        changes = {"finish_continuations": {task_id: state}}
+        if child is not None:
+            changes["task_nodes"] = {child["task_id"]: child}
+        with self.index.lock:
+            return self._append_changes(run_id, changes)
+
+    def save_progress(self, run: StaticRun, task_id: str | None) -> bool:
+        """Journal one dispatch transition or task event, including directly affected nodes."""
+        with self.index.lock:
+            if run.run_id not in self._journals:
+                return False
+            continuation = run.finish_continuations.get(task_id)
+            if run.is_terminal() and not (
+                run.status == "succeeded" and continuation and continuation["status"] == "pending"
+            ):
+                return False  # Terminal snapshots must stand alone after delivery.
+            progress = run.progress_fields()
+            if run.status == "succeeded":
+                progress["result_summary"] = to_json_safe(run.result_summary)
+            changes = dict(progress)
+            if task_id is None:
+                # Only roots can have been rebound during initial dispatch.
+                changes["dispatch"] = run._dispatch
+                nodes = run._dispatch["root_task_ids"] if run._dispatch["status"] != "active" else ()
+            else:
+                task = run.task_nodes[task_id]
+                nodes = [task_id]
+                if task["status"] == "succeeded":
+                    nodes.extend(task["children"])
+                if continuation:
+                    changes["finish_continuations"] = {task_id: continuation}
+            changes["task_nodes"] = {tid: run.task_snapshot(tid) for tid in nodes}
+            if not self._append_changes(run.run_id, changes):
+                return False
+            try:
+                self.index.update_progress(run.run_id, progress)
+            except BaseException:
+                self.index.ready = False
+                raise
+            return True
+
+    def _retire_journal(self, run_id: str):
+        # Never append beyond an uncertain write. The next save must checkpoint.
+        self._replayed[run_id] = self._journals.pop(run_id).path
+        self._writers.release(self._replayed[run_id])
+
     def _write_run(self, snapshot: Dict[str, Any]):
         run_id = snapshot["run_id"]
         run_dir = self.run_dir(run_id)
+        previous = self._journals.get(run_id)
+        active = (
+            (snapshot.get("dispatch") or {}).get("status") in {"prepared", "dispatching", "active"}
+            and isinstance(snapshot.get("task_nodes"), dict)
+            and isinstance(snapshot.get("finish_continuations"), dict)
+            and (
+                snapshot.get("status") in ACTIVE_STATIC_RUN_STATUSES
+                or (previous is not None and snapshot.get("status") == "succeeded"
+                    and any(c.get("status") == "pending" for c in snapshot["finish_continuations"].values()))
+            )
+        )
+        payload = {**snapshot, "schema": "static_run", "schema_version": SCHEMA_VERSION}
+        if previous and active:
+            try:
+                if previous.append(payload):
+                    return
+            except BaseException:
+                self._retire_journal(run_id)
+                raise
+
         run_dir_existed = run_dir.exists()
         _ensure_private_directory(run_dir)
         if not run_dir_existed:
             _fsync_directory(self.runs_dir)
-        payload = {
-            **to_json_safe(snapshot),
-            "schema": "static_run",
-            "schema_version": SCHEMA_VERSION,
-        }
+        payload = to_json_safe(payload)
+        current = RunJournal(run_dir, payload, self._writers) if active else None
+        if current:
+            payload[POINTER] = current.token
         tmp_path = None
+        publishing = False
         try:
+            if current:
+                # The directory entry for the log must survive publication of its pointer.
+                _fsync_directory(run_dir)
             with tempfile.NamedTemporaryFile(
                 mode="w",
                 encoding="utf-8",
@@ -760,22 +871,41 @@ class StaticRunStore:
             ) as handle:
                 tmp_path = Path(handle.name)
                 _set_private_file_descriptor_mode(handle.fileno())
-                json.dump(payload, handle, ensure_ascii=False, indent=2, sort_keys=True)
+                handle.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
                 handle.write("\n")
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.chmod(tmp_path, PRIVATE_FILE_MODE)
+            # POSIX rename retains the private mode set on the open descriptor.
+            if not hasattr(os, "fchmod"):
+                os.chmod(tmp_path, PRIVATE_FILE_MODE)
             target_path = self.run_json_path(run_id)
+            # A network filesystem may complete a rename before reporting an error.
+            publishing = True
+            self._journals.pop(run_id, None)
+            if previous:
+                self._writers.release(previous.path)
+                self._replayed[run_id] = previous.path
             os.replace(tmp_path, target_path)
             tmp_path = None
-            os.chmod(target_path, PRIVATE_FILE_MODE)
             _fsync_directory(run_dir)
         finally:
             if tmp_path is not None:
                 tmp_path.unlink(missing_ok=True)
+            if current and not publishing:
+                current.path.unlink(missing_ok=True)
 
+        if current:
+            self._journals[run_id] = current
+        old_path = self._replayed.pop(run_id, None)
+        if old_path:
+            # Only retire the old generation once the replacement is durable.
+            try:
+                old_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         if snapshot.get("status") in TERMINAL_STATIC_RUN_STATUSES:
             self._event_log_states.pop(self.events_path(run_id), None)
+            self._writers.release(self.events_path(run_id))
 
     def _event_log_state(self, run_id: str) -> _EventLogState:
         events_path = self.events_path(run_id)
@@ -818,29 +948,23 @@ class StaticRunStore:
         needs_separator: bool,
     ) -> Dict[str, Any]:
         run_dir = self.run_dir(run_id)
-        run_dir_existed = run_dir.exists()
-        _ensure_private_directory(run_dir)
-        if not run_dir_existed:
-            _fsync_directory(self.runs_dir)
         events_path = self.events_path(run_id)
-        events_existed = events_path.exists()
-        descriptor = os.open(
-            str(events_path),
-            os.O_WRONLY | os.O_CREAT | os.O_APPEND,
-            PRIVATE_FILE_MODE,
-        )
-        with os.fdopen(descriptor, "a", encoding="utf-8") as handle:
-            _set_private_file_descriptor_mode(handle.fileno())
-            serialized = json.dumps(payload, ensure_ascii=False, sort_keys=True)
-            if needs_separator:
-                handle.write("\n")
-            handle.write(serialized)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.chmod(events_path, PRIVATE_FILE_MODE)
-        if not events_existed:
-            _fsync_directory(run_dir)
+        first = state is None or not state.events
+        if first:
+            existed = run_dir.exists()
+            _ensure_private_directory(run_dir)
+            if not existed:
+                _fsync_directory(self.runs_dir)
+        serialized = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        record = (("\n" if needs_separator else "") + serialized + "\n").encode("utf-8")
+        with self.index.lock:
+            self._writers.append(events_path, record, create=first)
+            if first:
+                if not hasattr(os, "fchmod"):
+                    os.chmod(events_path, PRIVATE_FILE_MODE)
+                _fsync_directory(run_dir)
+            if state is None:
+                self._writers.release(events_path)
 
         stored_event = json.loads(serialized)
         if state is None or self._event_log_states.get(events_path) is not state:
@@ -908,9 +1032,29 @@ class StaticRunStore:
             raise ValueError(f"Static run not found: {run_id}")
         os.chmod(path.parent, PRIVATE_DIR_MODE)
         os.chmod(path, PRIVATE_FILE_MODE)
-        with path.open("r", encoding="utf-8") as handle:
-            _set_private_file_descriptor_mode(handle.fileno())
-            return json.load(handle)
+        with self.index.lock:
+            def checkpoint():
+                with path.open("r", encoding="utf-8") as handle:
+                    _set_private_file_descriptor_mode(handle.fileno())
+                    return json.load(handle)
+
+            snapshot = checkpoint()
+            if POINTER in snapshot:
+                token = snapshot[POINTER]
+                try:
+                    snapshot = replay(path.parent, snapshot)
+                except JournalError:
+                    # Another reader may race a writer compacting the previous generation.
+                    snapshot = checkpoint()
+                    if token == snapshot.get(POINTER):
+                        raise
+                    if POINTER not in snapshot:
+                        return snapshot
+                    token = snapshot[POINTER]
+                    snapshot = replay(path.parent, snapshot)
+                if run_id not in self._journals:
+                    self._replayed[run_id] = journal_path(path.parent, token)
+            return snapshot
 
     def load_events(self, run_id: str, after: int | None = None) -> List[Dict[str, Any]]:
         path = self.events_path(run_id)
@@ -955,15 +1099,42 @@ class StaticRunStore:
             try:
                 snapshot = self.load_run(path.parent.name)
                 snapshots.append(snapshot)
+            except JournalError:
+                raise
             except Exception:
                 continue
         snapshots.sort(key=lambda item: item.get("created_time") or 0, reverse=True)
         return snapshots
 
+    def _recover_finish_event(self, snapshot):
+        run_id = snapshot["run_id"]
+        events = self.load_events(run_id)
+        terminal = [event for event in events if event["type"] == "finish_workflow"]
+        if len(terminal) > 1:
+            raise JournalError(f"Duplicate finish_workflow event for run {run_id}")
+        if not terminal:
+            event = {
+                "type": "finish_workflow",
+                "seq": (_event_sequence(events[-1]) if events else 0) + 1,
+                "timestamp": _utc_timestamp(),
+                "schema_version": SCHEMA_VERSION,
+                "data": {"run_id": run_id, "workflow_id": snapshot["workflow_id"],
+                         "run_status": "succeeded"},
+            }
+            self.append_event_once(run_id, event)
+            events.append(event)
+        snapshot["event_count"] = len(events)
+        snapshot["last_event_seq"] = _event_sequence(events[-1])
+
     def recover_interrupted_runs(self) -> List[Dict[str, Any]]:
         recovered = []
         for snapshot in self.list_runs():
             if snapshot.get("status") not in ACTIVE_STATIC_RUN_STATUSES:
+                if snapshot["run_id"] in self._replayed:
+                    # Success can be saved before the final workflow event is sent.
+                    if snapshot["status"] == "succeeded":
+                        self._recover_finish_event(snapshot)
+                    self.save_run(snapshot)
                 continue
 
             run_id = snapshot["run_id"]

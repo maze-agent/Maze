@@ -1187,13 +1187,19 @@ curl -s -X POST http://localhost:8000/dynamic_runs/<run_id>/finalize \
 
 ### 9.2 持久化
 
-静态 run 的持久化由 Maze Core 独占，每个 run 在 Core workspace 下有自己的目录：
+Maze Core 独占静态 run 的写入。每个 run 在 Core workspace 下有独立目录。
 
 ```
 workspace/workflow_runs/static_runs/{run_id}/
-  ├── run.json          # 最新快照
-  └── events.jsonl      # 事件流（append-only）
+  ├── run.json              # 检查点
+  ├── .state-<token>.jsonl  # 提交和运行期间可能存在的增量日志
+  └── events.jsonl          # 只追加的事件流
 ```
+
+查询当前状态时使用 SDK、Workbench 或 `StaticRunStore.load_run()`，它们会合并检查点和增量日志。
+任务状态、后继派发和通知进度发生变化时，Core 在继续执行前同步写入变动字段。
+日志达到上限时 Core 会替换检查点。运行结束且通知处理完毕后，`run.json` 包含完整快照。
+Core 重启会标记中断的运行，恢复状态不会自动重放已派发的任务。
 
 环境变量 `MAZE_WORKSPACE_DIR` 可覆盖默认 workspace 路径。
 

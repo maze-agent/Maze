@@ -6,11 +6,15 @@ import ast
 import hashlib
 import json
 import math
+import statistics
 from dataclasses import asdict, dataclass
 from typing import Any
 
 MIB = 1024 * 1024
-PEAK_MARGIN = 1.15
+PEAK_MARGIN_PCT = 15
+PEAK_MARGIN = (100 + PEAK_MARGIN_PCT) / 100
+MIN_TASK_MARGIN_PCT = 10
+PEAK_WINDOW = 8
 OOM_GROWTH = 1.25
 GPU_PEAK_KEYS = (
     "gpu_memory_peak_reserved_bytes",
@@ -150,9 +154,13 @@ class ResourceDecision:
     context: ResourceContext
     sources: tuple[str, ...]
     sample_count: int = 0
+    peak_policy: dict | None = None
 
     def to_dict(self) -> dict:
-        return {**asdict(self), "context": self.context.to_dict()}
+        result = asdict(self)
+        if self.peak_policy is None:
+            del result["peak_policy"]
+        return result
 
 
 class ResourceLimitExceeded(ValueError):
@@ -163,6 +171,21 @@ def observed_peak_bytes(metrics: dict | None) -> int | None:
     metrics = metrics or {}
     values = [positive_int(metrics[k]) for k in GPU_PEAK_KEYS if k in metrics]
     return max(values) if values else None
+
+
+def _task_peak_policy(history: dict) -> dict:
+    """Adjust headroom, keeping the all-time peak as the base reservation."""
+    samples = history.get("recent_peak_bytes", ())
+    count = len(samples)
+    cv = None
+    margin = PEAK_MARGIN_PCT
+    if count >= 4:
+        cv = statistics.pstdev(samples) / statistics.fmean(samples)
+        # One extra percentage point per missing sample. Variation can
+        # independently restore the full margin, even with a full window.
+        extra = max(PEAK_WINDOW - count, 100 * cv)
+        margin = min(PEAK_MARGIN_PCT, MIN_TASK_MARGIN_PCT + extra)
+    return {"window_samples": count, "cv": cv, "margin_pct": round(margin, 4)}
 
 
 def recommend_resources(
@@ -190,7 +213,11 @@ def recommend_resources(
         amount = estimate
         sources.append("model_weights")
     peak = positive_int(history.get("success_peak_bytes"))
-    observed = math.ceil(peak * PEAK_MARGIN / MIB)
+    peak_policy = None
+    if peak and context.scope == "task" and failure is None:
+        peak_policy = _task_peak_policy(history)
+    margin = peak_policy["margin_pct"] if peak_policy else PEAK_MARGIN_PCT
+    observed = math.ceil(peak * (100 + margin) / (100 * MIB))
     lower_bound = positive_int(history.get("oom_lower_bound_mib"))
     if observed > amount:
         amount = observed
@@ -221,4 +248,5 @@ def recommend_resources(
         context,
         tuple(sources),
         positive_int(history.get("success_samples")),
+        peak_policy,
     )

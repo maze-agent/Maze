@@ -144,6 +144,10 @@ Queue diagnostics report `task_ema` for a known fingerprint. A new fingerprint u
 | `MAZE_HACS_DCT_EMA_ALPHA` | `0.2` | greater than 0 and at most 1 |
 | `MAZE_HACS_STARVATION_SECONDS` | `600` | greater than 0 |
 
+**Experimental weight-file prefetch.** Set `MAZE_MODEL_PREFETCH=1` on the head to let idle GPU standby workers read local Safetensors pages for ready direct-inference tasks. It is off by default. The scheduler uses the latest GPU queue order and eligible nodes without reserving GPU capacity or changing task placement. A worker stops prefetching when it receives real work. Keep the same model directory on participating nodes. Only standard, regular weight files beneath the configured model root are eligible. The task can always load the checkpoint normally.
+
+`MAZE_PREFETCH_MAX_MIB` defaults to 8192 per node and limits speculative reads over a two-minute accounting period. A checkpoint must fit the remaining budget. Memory pressure, task cancellation and filesystems that bypass the Linux page cache can stop a read early. The OS owns cached pages. No weight tensors are pinned or retained. Inspect `get_cluster_resources()["standby_workers"]["prefetch"]` to distinguish already resident pages (`cached`), completed reads (`warmed`), partial reads (`cancelled`) and mounts without observed residency (`uncached`). A dispatch matching a recent hint does not prove a cache hit.
+
 Warm standby workers are enabled by default. GPU workers are single-use. Maze starts a replacement when a worker is leased so imports overlap with the current task. `MAZE_STANDBY_GPU_WORKERS` sets the number of idle or warming GPU workers per node (default 1). Each worker consumes host memory. Disable standby creation and execution together with:
 
 ```bash
@@ -188,6 +192,14 @@ print(run["result_summary"])
 ```
 
 `@workflow` builds a DAG without executing task functions locally. Visual and external DAG builders can submit the same contract with `MaClient.submit_workflow(spec)`.
+
+### Waiting for runs and backing up state
+
+`client.wait_run(run_id, timeout=...)` waits for terminal updates from Core. Requests are renewed after at most 20 seconds. An explicit `poll_interval` selects periodic polling. With an older Head the client falls back to periodic polling. Other subscribers continue to receive the same run events.
+
+For a live static run, `run.json` is a checkpoint. The current state can also include a private `.state-*.jsonl` change log in the same directory. Use the SDK, Workbench or `StaticRunStore.load_run()` to inspect it. Each state change is synchronized before advancing. Core periodically replaces the checkpoint, and completed runs use a standalone `run.json` plus the existing event log. Existing snapshots remain readable.
+
+Back up the whole workspace, including hidden logs. For a consistent copy, drain workers and stop the Head or use a filesystem snapshot. Finish active runs with this version before downgrading. After an unexpected Head exit, recovery keeps committed observations and marks incomplete runs interrupted. It does not automatically rerun external actions.
 
 ### Model invocation recovery
 

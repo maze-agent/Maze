@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import copy
 import json
 import os
 import threading
 import time
+import weakref
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Dict
@@ -13,6 +15,8 @@ from maze.core.workflow.dynamic_store import default_workspace_dir
 from maze.core.workflow.resources import normalize_resources
 from maze.core.resource_policy import (
     GPU_PEAK_KEYS,
+    MIN_TASK_MARGIN_PCT,
+    PEAK_WINDOW,
     ResourceContext,
     observed_peak_bytes,
     recommend_resources,
@@ -22,6 +26,15 @@ from maze.core.resource_policy import (
 SCHEMA_VERSION = 3
 MAX_PROFILES = 1024
 MAX_OBSERVATION_IDS = 8192
+MAX_RECENT = 100
+
+# A workspace has one writing Core. Coordinate separate handles within that process.
+_LOCKS = weakref.WeakValueDictionary()
+_LOCKS_GUARD = threading.Lock()
+
+
+def _version(stat: os.stat_result) -> tuple[int, int, int, int]:
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
 
 
 def _int_value(value: Any, default: int = 0) -> int:
@@ -51,7 +64,10 @@ class ResourceHistoryStore:
     def __init__(self, path: str | os.PathLike[str] | None = None):
         root = default_workspace_dir()
         self.path = Path(path).expanduser().resolve() if path else root / "resource_history.json"
-        self._lock = threading.RLock()
+        with _LOCKS_GUARD:
+            self._lock = _LOCKS.setdefault(self.path, threading.RLock())
+        self._cache = None
+        self._recent_json = []
 
     def _empty(self) -> Dict[str, Any]:
         return {
@@ -67,34 +83,62 @@ class ResourceHistoryStore:
 
     def load(self) -> Dict[str, Any]:
         with self._lock:
-            try:
-                with self.path.open("r", encoding="utf-8") as handle:
-                    data = json.load(handle)
-                if isinstance(data, dict):
-                    if int(data.get("schema_version", 1)) > SCHEMA_VERSION:
-                        raise ValueError(
-                            "Resource history was written by a newer Maze version"
-                        )
-                    data["schema_version"] = SCHEMA_VERSION
-                    data.setdefault("models", {})
-                    data.setdefault("tasks", {})
-                    data.setdefault("recent_observations", [])
-                    # Old aggregates remain diagnostic; only scoped profiles feed decisions.
-                    data.setdefault("profiles", {})
-                    data.setdefault("observation_ids", [])
-                    return data
-                raise ValueError("Resource history must contain an object")
-            except FileNotFoundError:
-                return self._empty()
+            return copy.deepcopy(self._current())
+
+    def _current(self) -> Dict[str, Any]:
+        """Return the private snapshot under the path lock, invalidating external changes."""
+        try:
+            if self._cache is not None and self._cache[0] == _version(self.path.stat()):
+                return self._cache[1]
+            with self.path.open("r", encoding="utf-8") as handle:
+                version = _version(os.fstat(handle.fileno()))
+                data = json.load(handle)
+        except FileNotFoundError:
+            self._cache = None
+            self._recent_json = []
+            return self._empty()
+
+        if not isinstance(data, dict):
+            raise ValueError("Resource history must contain an object")
+        if int(data.get("schema_version", 1)) > SCHEMA_VERSION:
+            raise ValueError("Resource history was written by a newer Maze version")
+        data["schema_version"] = SCHEMA_VERSION
+        data.setdefault("models", {})
+        data.setdefault("tasks", {})
+        data.setdefault("recent_observations", [])
+        # Old aggregates remain diagnostic; only scoped profiles feed decisions.
+        data.setdefault("profiles", {})
+        data.setdefault("observation_ids", [])
+        self._recent_json = [
+            json.dumps(item, ensure_ascii=False, separators=(",", ":"))
+            for item in data["recent_observations"][-MAX_RECENT:]
+        ]
+        self._cache = (version, data)
+        return data
 
     def _save(self, data: Dict[str, Any]) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if not self.path.parent.is_dir():
+            self.path.parent.mkdir(parents=True, exist_ok=True)
         data["updated_time"] = time.time()
         tmp_path = self.path.with_suffix(f".{os.getpid()}.{time.time_ns()}.tmp")
-        with tmp_path.open("w", encoding="utf-8") as handle:
-            json.dump(to_json_safe(data), handle, ensure_ascii=False, indent=2, sort_keys=True)
-            handle.write("\n")
-        os.replace(tmp_path, self.path)
+        try:
+            with tmp_path.open("w", encoding="utf-8") as handle:
+                # Every fragment comes from json.dumps. Only the list of immutable
+                # observations can be reused. Keep the on-disk document standalone.
+                fields = {k: v for k, v in data.items() if k != "recent_observations"}
+                body = json.dumps(fields, ensure_ascii=False, separators=(",", ":"))
+                handle.write(body[:-1])
+                handle.write(',"recent_observations":[')
+                handle.write(",".join(self._recent_json))
+                handle.write("]}\n")
+            # Network mounts may finalize mtime at close. Capture the version
+            # of our own closed inode, before publishing it under the shared name.
+            version = _version(tmp_path.stat())
+            os.replace(tmp_path, self.path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+        self._cache = (version, data)
 
     def apply(
         self,
@@ -111,8 +155,8 @@ class ResourceHistoryStore:
 
     def lookup(self, context: ResourceContext) -> Dict[str, Any]:
         with self._lock:
-            profiles = self.load()["profiles"]
-            result = dict(profiles.get(context.key, {}))
+            profiles = self._current()["profiles"]
+            result = copy.deepcopy(profiles.get(context.key, {}))
             if context.scope == "model_instance" and context.features:
                 base = profiles.get(replace(context, features=()).key, {})
                 for key in ("success_peak_bytes", "oom_lower_bound_mib"):
@@ -162,19 +206,26 @@ class ResourceHistoryStore:
             "resource_context": context.to_dict() if context else None,
         }
 
+        result = to_json_safe(observation)
         with self._lock:
-            data = self.load()
+            data = self._current()
             if observation_id and observation_id in data["observation_ids"]:
-                return to_json_safe(observation)
-            self._update_record(data.setdefault("tasks", {}), str(task_name or task_id), observation)
+                return result
+            # Until replace succeeds, any error must force the next lookup back to disk.
+            self._cache = None
+            # Only the new record needs conversion. Detach nested caller-owned objects
+            # and normalize tuples exactly as a subsequent JSON reload would.
+            encoded = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+            stored = json.loads(encoded)
+            self._update_record(data.setdefault("tasks", {}), str(task_name or task_id), stored)
             model_key = model_anchor_key(model_anchor)
             if model_key:
-                self._update_record(data.setdefault("models", {}), model_key, observation)
+                self._update_record(data.setdefault("models", {}), model_key, stored)
             if context:
                 profile = data["profiles"].setdefault(
                     context.key,
                     {
-                        "context": context.to_dict(),
+                        "context": stored["resource_context"],
                         "success_samples": 0,
                         "success_peak_bytes": 0,
                         "oom_lower_bound_mib": 0,
@@ -188,6 +239,21 @@ class ResourceHistoryStore:
                     profile["success_peak_bytes"] = max(
                         profile["success_peak_bytes"], peak
                     )
+                    if context.scope == "task" and peak > 0:
+                        recent_peaks = profile.setdefault("recent_peak_bytes", [])
+                        # A step up beyond the minimum safety margin needs new evidence.
+                        if recent_peaks and (
+                            peak * 100 > max(recent_peaks) * (100 + MIN_TASK_MARGIN_PCT)
+                        ):
+                            recent_peaks.clear()
+                        recent_peaks.append(peak)
+                        del recent_peaks[:-PEAK_WINDOW]
+                if not success and context.scope == "task":
+                    failure = (error or {}).get("memory_failure") or {}
+                    if required_gpu_mem_mib or (
+                        isinstance(failure, dict) and failure.get("device_type") == "cuda"
+                    ):
+                        profile.pop("recent_peak_bytes", None)
                 if (
                     not success
                     and required_gpu_mem_mib
@@ -212,8 +278,10 @@ class ResourceHistoryStore:
                 data["observation_ids"].append(observation_id)
                 del data["observation_ids"][:-MAX_OBSERVATION_IDS]
             recent = data.setdefault("recent_observations", [])
-            recent.append(to_json_safe(observation))
-            del recent[:-100]
+            recent.append(stored)
+            del recent[:-MAX_RECENT]
+            self._recent_json.append(encoded)
+            del self._recent_json[:-MAX_RECENT]
             for bucket_name in ("models", "tasks"):
                 bucket = data[bucket_name]
                 if len(bucket) > MAX_PROFILES:
@@ -224,7 +292,7 @@ class ResourceHistoryStore:
                         )
                     ]
             self._save(data)
-        return to_json_safe(observation)
+        return result
 
     def _update_record(self, bucket: Dict[str, Any], key: str, observation: Dict[str, Any]) -> None:
         record = bucket.setdefault(key, {

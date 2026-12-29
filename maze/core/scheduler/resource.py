@@ -123,7 +123,8 @@ class Node():
         return "updated"
 
 class ResourceManager():
-    def __init__(self):
+    def __init__(self, *, on_release=None):
+        self._on_release = on_release
         self.head_node_id = None
         self.head_node_ip = None
         self.nodes:Dict[str,Node] = {}
@@ -553,7 +554,8 @@ class ResourceManager():
         ).strip().lower()
         dag_context = self.dag_context_manager.get_context(workflow_id)
         affinity_node_id = dag_context.preferred_node_id if dag_context else None
-        self._refresh_head_local_models()
+        if required_model or required_capability == "local_models":
+            self._refresh_head_local_models()
         try:
             ray_nodes = self._ray_node_index()
         except RayNodeQueryError:
@@ -834,7 +836,7 @@ class ResourceManager():
         node.available_resources = available
         node.last_resource_update_time = time.time()
 
-    def release_lease(self, lease_id: str | None) -> bool:
+    def release_lease(self, lease_id: str | None, *, notify: bool = True) -> bool:
         lease = self.active_leases.pop(lease_id, None)
         if lease is None:
             return False
@@ -847,6 +849,8 @@ class ResourceManager():
                     self.running_task_counts.get(node_id, 0) - 1,
                 )
             self._recompute_node_available_resources(node_id)
+            if notify and self._on_release is not None:
+                self._on_release()
         return True
 
     def release_task_resource(self,tasks:List[TaskRuntime]):
@@ -855,7 +859,17 @@ class ResourceManager():
         '''
         assert isinstance(tasks,list)
         for task in tasks:
-            self.release_lease(getattr(task, "lease_id", None))
+            # When a successful GPU task has successors, let the next ready
+            # message wake placement so HACS can rank it alongside the backlog.
+            context = getattr(task, "scheduling_context", {}) or {}
+            depth = context.get("n_desc") if isinstance(context, dict) else None
+            advancing = (
+                getattr(task, "status", None) == "finished"
+                and getattr(task, "task_kind", None) == "gpu"
+                and isinstance(depth, (int, float)) and depth > 0
+                and context.get("mode") == "static"
+            )
+            self.release_lease(getattr(task, "lease_id", None), notify=not advancing)
 
     def release_instance_resource(self,resource_detail:dict):
         '''

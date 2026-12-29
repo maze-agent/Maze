@@ -8,6 +8,7 @@ from typing import Any, Callable, Dict
 import ray
 
 from maze.core.scheduler.runner import execute_code_task_in_worker
+from maze.core.scheduler.model_prefetch import FileWarmup, ReadyPrefetch
 
 
 STANDBY_WORKER_RESOURCE_OPTIONS = {
@@ -42,6 +43,7 @@ class StandbyWorker:
         self.node_id = node_id
         self.worker_type = worker_type
         self.created_time = time.time()
+        self._prefetch = None
         self.ready = False
         self.warmed_modules = []
         self.warmup_errors = []
@@ -79,6 +81,19 @@ class StandbyWorker:
             "zero_vram": True,
         }
 
+    def prefetch_weights(self, model, budget):
+        if self.worker_type != "gpu" or (self._prefetch and self._prefetch.result is None):
+            return {"status": "skipped"}
+        self._prefetch = FileWarmup()
+        self._prefetch.start(model, budget)
+
+    def prefetch_status(self, cancel=False):
+        if self._prefetch is None:
+            return {"status": "skipped"}
+        if cancel:
+            self._prefetch.cancel.set()
+        return self._prefetch.result
+
     def execute_code_task(
         self,
         code_str: str = None,
@@ -90,6 +105,8 @@ class StandbyWorker:
         model_resource_observer: dict | None = None,
         invocation_policy: dict | None = None,
     ):
+        if self._prefetch:
+            self._prefetch.cancel.set()
         return execute_code_task_in_worker(
             code_str=code_str,
             code_ser=code_ser,
@@ -116,6 +133,7 @@ class StandbyWorkerPoolManager:
         self.enabled = enabled
         self.actor_factory = actor_factory or self._start_actor
         self.actor_killer = actor_killer or ray.kill
+        self.prefetch = None
         self.node_workers: Dict[str, Dict[str, list[Any]]] = {}
         self.busy_worker_ids: set[int] = set()
         self._warmups = {}
@@ -129,7 +147,15 @@ class StandbyWorkerPoolManager:
             value = os.environ.get(f"MAZE_STANDBY_{worker_type.upper()}_WORKERS")
             if value is not None:
                 sizes[worker_type] = max(0, int(value))
-        return cls(pool_sizes=sizes, enabled=enabled)
+        pool = cls(pool_sizes=sizes, enabled=enabled)
+        if enabled and sizes["gpu"] and _env_flag("MAZE_MODEL_PREFETCH", False):
+            try:
+                mib = int(os.environ.get("MAZE_PREFETCH_MAX_MIB", "8192"))
+            except ValueError:
+                mib = 0
+            if mib > 0:
+                pool.prefetch = ReadyPrefetch(mib * 1024**2)
+        return pool
 
     def _start_actor(self, node_id: str, worker_type: str):
         actor = StandbyWorker.options(
@@ -279,4 +305,5 @@ class StandbyWorkerPoolManager:
             "target_pool_sizes": dict(self.pool_sizes),
             "nodes": nodes,
             "execution": self._execution_snapshot(),
+            **({"prefetch": self.prefetch.snapshot()} if self.prefetch else {}),
         }

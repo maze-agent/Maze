@@ -18,7 +18,7 @@ class RunIndex:
         self._db.executescript("""
             CREATE TABLE runs (
                 id TEXT PRIMARY KEY, created REAL, status TEXT, workspace TEXT,
-                benchmark INTEGER, parent TEXT, summary TEXT
+                benchmark INTEGER, parent TEXT, summary TEXT, progress TEXT
             );
             CREATE INDEX run_order ON runs (created DESC, id DESC);
             CREATE INDEX workspace_order ON runs (workspace, created DESC, id DESC);
@@ -34,6 +34,7 @@ class RunIndex:
             metadata.get("benchmark") == "gaia",
             str(metadata.get("retried_from_run_id") or ""),
             json.dumps(self._summarize(snapshot), ensure_ascii=False, separators=(",", ":")),
+            None,
         )
 
     def rebuild(self, snapshots):
@@ -41,7 +42,7 @@ class RunIndex:
         self._db.execute("BEGIN")
         try:
             self._db.execute("DELETE FROM runs")
-            self._db.executemany("INSERT INTO runs VALUES (?,?,?,?,?,?,?)", map(self._values, snapshots))
+            self._db.executemany("INSERT INTO runs VALUES (?,?,?,?,?,?,?,?)", map(self._values, snapshots))
             self._db.commit()
         except BaseException:
             self._db.rollback()
@@ -50,7 +51,15 @@ class RunIndex:
 
     def update(self, snapshot):
         if self.ready:
-            self._db.execute("INSERT OR REPLACE INTO runs VALUES (?,?,?,?,?,?,?)", self._values(snapshot))
+            self._db.execute("INSERT OR REPLACE INTO runs VALUES (?,?,?,?,?,?,?,?)", self._values(snapshot))
+
+    def update_progress(self, run_id, progress):
+        """Update volatile fields without re-encoding the immutable workflow spec."""
+        if self.ready:
+            self._db.execute(
+                "UPDATE runs SET status=?, progress=? WHERE id=?",
+                (progress["status"], json.dumps(progress, separators=(",", ":")), run_id),
+            )
 
     def remove(self, run_id):
         self._db.execute("DELETE FROM runs WHERE id = ?", (run_id,))
@@ -72,8 +81,11 @@ class RunIndex:
         ).fetchall()
 
     def summary(self, run_id):
-        row = self._db.execute("SELECT summary FROM runs WHERE id = ?", (run_id,)).fetchone()
-        return json.loads(row[0])
+        row = self._db.execute("SELECT summary, progress FROM runs WHERE id = ?", (run_id,)).fetchone()
+        result = json.loads(row[0])
+        if row[1] is not None:
+            result.update(json.loads(row[1]))
+        return result
 
     def children(self, parent, *, public_only=False):
         visible = " AND benchmark = 0" if public_only else ""
